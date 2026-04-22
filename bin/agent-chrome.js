@@ -80,8 +80,9 @@ Snapshots:
 Interactions:
   click @eN                     Click element by ref
   click <x> <y>                 Click at viewport coordinates (raw mouse event)
-  fill @eN "text"               Clear field and type text
-  type @eN "text"               Append text to field
+  fill @eN "text"               Clear field and type text (verifies result)
+  fill @eN "text" --append      Insert text without clearing existing value
+  type @eN "text"               Append text to field (legacy alias for fill --append)
   select @eN "value"            Select dropdown option
   check @eN                     Check checkbox/radio
   uncheck @eN                   Uncheck checkbox
@@ -345,10 +346,33 @@ async function cmdClick(client, targetId) {
 }
 
 async function cmdFill(client, targetId) {
-  requireArg(restArgs[0], 'fill', '@eN "text"');
-  requireArg(restArgs[1], 'fill', '@eN "text"');
-  const result = await actions.fill(client, port, targetId, restArgs[0], restArgs.slice(1).join(' '), agentId);
-  console.log(`✓ Filled ${restArgs[0]} with "${result.text}"`);
+  // Extract --append flag from restArgs (may appear before or after positionals)
+  let append = false;
+  const positional = [];
+  for (const a of restArgs) {
+    if (a === '--append' || a === '-a') append = true;
+    else positional.push(a);
+  }
+
+  requireArg(positional[0], 'fill', '@eN "text" [--append]');
+  requireArg(positional[1], 'fill', '@eN "text" [--append]');
+  const refArg = positional[0];
+  const text = positional.slice(1).join(' ');
+
+  const result = await actions.fill(client, port, targetId, refArg, text, agentId, { append });
+
+  if (!result.verified) {
+    console.error(`✗ Fill not verified for ${refArg}`);
+    console.error(`  expected: ${JSON.stringify(result.expected)}`);
+    console.error(`  actual:   ${JSON.stringify(result.after)}`);
+    console.error(`  before:   ${JSON.stringify(result.before)}`);
+    console.error(`  method:   ${result.method}`);
+    process.exit(1);
+  }
+
+  const verb = append ? 'Appended to' : 'Filled';
+  const note = result.method === 'setter-fallback' ? ' (setter-fallback)' : '';
+  console.log(`✓ ${verb} ${refArg} with "${result.after}"${note}`);
 }
 
 async function cmdType(client, targetId) {

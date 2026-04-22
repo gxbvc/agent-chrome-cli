@@ -10,7 +10,8 @@ agent-chrome --tab t1 snapshot -c              # Compact accessibility snapshot
 agent-chrome --tab t1 snapshot -ic             # Interactive elements only (smallest)
 agent-chrome --tab t1 click @e5                # Click element by ref
 agent-chrome --tab t1 click 420 312            # Click at viewport coords (iframes/canvas/shadow DOM escape hatch)
-agent-chrome --tab t1 fill @e3 "text"          # Clear field and type text
+agent-chrome --tab t1 fill @e3 "text"          # Clear field and type text (verifies result, exits non-zero if mismatch)
+agent-chrome --tab t1 fill @e3 "text" --append # Insert text without clearing existing value
 agent-chrome --tab t1 type @e3 "text"          # Append text (don't clear)
 agent-chrome --tab t1 select @e3 "value"       # Select dropdown option
 agent-chrome --tab t1 check @e3                # Check checkbox/radio

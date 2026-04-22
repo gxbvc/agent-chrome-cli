@@ -87,35 +87,130 @@ export async function click(client, port, targetId, refArg, agentId) {
 }
 
 /**
- * Fill an element — clear then set value. Works for inputs, textareas, contenteditable.
- * Uses the Input.insertText approach for React/Angular compatibility.
+ * Read the current text value of an input/textarea/contenteditable.
+ * Returns '' if the element has no value/text.
  */
-export async function fill(client, port, targetId, refArg, text, agentId) {
+async function readElementValue(client, backendDOMNodeId) {
+  const v = await callOnNode(client, backendDOMNodeId, `function() {
+    const tag = this.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return this.value || '';
+    if (this.isContentEditable) return this.textContent || '';
+    return (this.value ?? this.textContent ?? '');
+  }`);
+  return v ?? '';
+}
+
+/**
+ * Deterministically clear an input/textarea/contenteditable.
+ * Uses the native prototype setter so React/Vue/Angular internal trackers
+ * recognize the change (bypassing their "we know the real value" caches).
+ */
+async function clearElement(client, backendDOMNodeId) {
+  await callOnNode(client, backendDOMNodeId, `function() {
+    const tag = this.tagName;
+    if (tag === 'INPUT') {
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+      setter.call(this, '');
+      this.dispatchEvent(new Event('input', { bubbles: true }));
+    } else if (tag === 'TEXTAREA') {
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+      setter.call(this, '');
+      this.dispatchEvent(new Event('input', { bubbles: true }));
+    } else if (this.isContentEditable) {
+      this.textContent = '';
+      this.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
+    }
+  }`);
+}
+
+/**
+ * Fallback: set the element's value directly via the native setter,
+ * then fire input+change. Used when insertText+verify reports a mismatch.
+ */
+async function forceSetElementValue(client, backendDOMNodeId, text) {
+  await callOnNode(client, backendDOMNodeId, `function(v) {
+    const tag = this.tagName;
+    if (tag === 'INPUT') {
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+      setter.call(this, v);
+    } else if (tag === 'TEXTAREA') {
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+      setter.call(this, v);
+    } else if (this.isContentEditable) {
+      this.textContent = v;
+    } else if ('value' in this) {
+      this.value = v;
+    }
+    this.dispatchEvent(new Event('input', { bubbles: true }));
+    this.dispatchEvent(new Event('change', { bubbles: true }));
+  }`, text);
+}
+
+/**
+ * Fill an element. Works for inputs, textareas, contenteditable.
+ *
+ * Default (append=false): deterministically clears the field, then inserts `text`
+ * via CDP Input.insertText (which triggers real `input` events for React/Vue/etc.).
+ * After insert, reads back the value and retries with a direct setter fallback if
+ * the result doesn't match. Returns `{ before, after, verified, method }`.
+ *
+ * With append=true: inserts `text` at the current caret without clearing.
+ */
+export async function fill(client, port, targetId, refArg, text, agentId, options = {}) {
+  const { append = false } = options;
   const ref = resolveRef(port, targetId, refArg, agentId);
   const { DOM, Input } = client;
 
-  // Focus the element
+  const before = await readElementValue(client, ref.backendDOMNodeId);
+
   await DOM.focus({ backendNodeId: ref.backendDOMNodeId });
 
-  // Select all existing content
-  await Input.dispatchKeyEvent({ type: 'keyDown', key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, nativeVirtualKeyCode: 65, modifiers: 2 }); // Ctrl+A
-  await Input.dispatchKeyEvent({ type: 'keyUp', key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, nativeVirtualKeyCode: 65, modifiers: 2 });
+  if (!append) {
+    await clearElement(client, ref.backendDOMNodeId);
+  } else {
+    // Move caret to end of existing content so insertText appends rather than
+    // prepending (focus alone leaves the caret at position 0 in most browsers).
+    await callOnNode(client, ref.backendDOMNodeId, `function() {
+      const tag = this.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA') {
+        const end = (this.value || '').length;
+        try { this.setSelectionRange(end, end); } catch (_) { /* some input types don't support selection */ }
+      } else if (this.isContentEditable) {
+        const range = document.createRange();
+        range.selectNodeContents(this);
+        range.collapse(false);
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+    }`);
+  }
 
-  // Delete selected content
-  await Input.dispatchKeyEvent({ type: 'keyDown', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8 });
-  await Input.dispatchKeyEvent({ type: 'keyUp', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8 });
-
-  // Insert new text (fires all the right input events for React etc.)
   if (text) {
     await Input.insertText({ text });
   }
 
-  // Also dispatch change event for good measure
   await callOnNode(client, ref.backendDOMNodeId, `function() {
     this.dispatchEvent(new Event('change', { bubbles: true }));
   }`);
 
-  return { filled: true, ref: refArg, text };
+  const after = await readElementValue(client, ref.backendDOMNodeId);
+  const expected = append ? (before || '') + (text || '') : (text || '');
+  const verified = after === expected;
+  let method = 'insertText';
+
+  if (!verified && !append) {
+    // Retry with direct value setter. This is less faithful to real typing
+    // but guarantees the value lands, and we still fire input+change.
+    await forceSetElementValue(client, ref.backendDOMNodeId, text || '');
+    const after2 = await readElementValue(client, ref.backendDOMNodeId);
+    if (after2 === expected) {
+      return { filled: true, ref: refArg, text, before, after: after2, verified: true, method: 'setter-fallback', append };
+    }
+    return { filled: false, ref: refArg, text, before, after: after2, verified: false, expected, method: 'setter-fallback', append, reason: 'value-mismatch-after-fallback' };
+  }
+
+  return { filled: verified, ref: refArg, text, before, after, verified, expected, method, append };
 }
 
 /**
@@ -125,13 +220,12 @@ export async function type(client, port, targetId, refArg, text, agentId) {
   const ref = resolveRef(port, targetId, refArg, agentId);
   const { DOM, Input } = client;
 
-  // Focus the element
+  const before = await readElementValue(client, ref.backendDOMNodeId);
   await DOM.focus({ backendNodeId: ref.backendDOMNodeId });
-
-  // Insert text (appends to existing content)
   await Input.insertText({ text });
+  const after = await readElementValue(client, ref.backendDOMNodeId);
 
-  return { typed: true, ref: refArg, text };
+  return { typed: true, ref: refArg, text, before, after };
 }
 
 /**

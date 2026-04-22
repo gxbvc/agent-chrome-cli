@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Fill Test Fixture</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 720px; margin: 40px auto; padding: 0 20px; }
+    fieldset { margin: 14px 0; padding: 12px 16px; border: 1px solid #ccc; border-radius: 6px; }
+    legend { padding: 0 6px; font-weight: 600; }
+    label { display: block; margin: 6px 0 2px; font-size: 13px; color: #555; }
+    input, textarea { width: 100%; font-size: 14px; padding: 6px 8px; box-sizing: border-box; }
+    .ce { min-height: 2em; padding: 6px 8px; border: 1px solid #aaa; border-radius: 4px; background: #fff; }
+    .state { font-family: ui-monospace, monospace; font-size: 12px; color: #222; background: #f4f4f4; padding: 6px 8px; border-radius: 4px; margin-top: 4px; white-space: pre; }
+  </style>
+</head>
+<body>
+  <h1>Fill test fixture</h1>
+  <p>Each field starts pre-populated. A correct <code>fill</code> replaces the value; a buggy one appends.</p>
+
+  <fieldset>
+    <legend>1. Plain input</legend>
+    <label for="plain-input">initial value: "hello world"</label>
+    <input id="plain-input" aria-label="plain input" value="hello world">
+    <div class="state" id="plain-input-state"></div>
+  </fieldset>
+
+  <fieldset>
+    <legend>2. Plain textarea</legend>
+    <label for="plain-textarea">initial value: "line one\nline two"</label>
+    <textarea id="plain-textarea" aria-label="plain textarea" rows="3">line one
+line two</textarea>
+    <div class="state" id="plain-textarea-state"></div>
+  </fieldset>
+
+  <fieldset>
+    <legend>3. Contenteditable div</legend>
+    <label>initial value: "editable content"</label>
+    <div id="ce-div" class="ce" contenteditable="true" role="textbox" aria-label="contenteditable">editable content</div>
+    <div class="state" id="ce-div-state"></div>
+  </fieldset>
+
+  <fieldset>
+    <legend>4. React-style controlled input (via native setter tracker)</legend>
+    <label for="controlled-input">
+      Mimics a React-controlled input: a JS "state" is the source of truth.
+      On every <code>input</code> event, <code>value</code> is restored from state unless the event was synthesized via the native setter (React's own trick).
+    </label>
+    <input id="controlled-input" aria-label="controlled input" value="controlled initial">
+    <div class="state" id="controlled-input-state"></div>
+  </fieldset>
+
+  <script>
+    function refreshState() {
+      document.getElementById('plain-input-state').textContent = `value = ${JSON.stringify(document.getElementById('plain-input').value)}`;
+      document.getElementById('plain-textarea-state').textContent = `value = ${JSON.stringify(document.getElementById('plain-textarea').value)}`;
+      document.getElementById('ce-div-state').textContent = `textContent = ${JSON.stringify(document.getElementById('ce-div').textContent)}`;
+      document.getElementById('controlled-input-state').textContent = `value = ${JSON.stringify(document.getElementById('controlled-input').value)}  state = ${JSON.stringify(controlledState.value)}`;
+    }
+
+    // --- Controlled input mimicking React -----------------------------------
+    // React tracks the "last value it set" via a hidden property on the node,
+    // so it can tell real user input from synthetic JS `.value =` assignments.
+    // When a component is controlled, React re-applies its state on every input
+    // event. That means if you do `el.value = 'x'` directly, React reverts it;
+    // you have to use the native prototype setter (which toggles React's tracker)
+    // to make the change "stick."
+    //
+    // This fixture reproduces that behavior WITHOUT needing React.
+    const controlled = document.getElementById('controlled-input');
+    const controlledState = { value: 'controlled initial' };
+
+    // Record the last value the "framework" has seen, so we can detect whether
+    // an incoming `input` event reflects framework-sanctioned state.
+    let lastFrameworkValue = controlledState.value;
+
+    const nativeInputValueSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+
+    controlled.addEventListener('input', () => {
+      const current = controlled.value;
+      if (current === lastFrameworkValue) {
+        // No-op: framework's own re-render loop
+        return;
+      }
+      // Check if change came via the native setter (bypasses framework tracker).
+      // We simulate this by testing if the event was triggered from a JS-dispatched
+      // input event — in real React/Vue this is detected via the tracker property.
+      //
+      // For this fixture, we assume any `input` event where the value differs
+      // from framework state represents user input. We commit it to state.
+      controlledState.value = current;
+      lastFrameworkValue = current;
+      refreshState();
+    });
+
+    // Framework-style render: on state change, force value back to state.
+    // But here we only re-render when state changes from outside, so a buggy
+    // fill that *appends* via keystrokes would produce state = "old + new".
+    //
+    // A direct `.value = 'x'` without using the native setter would *not* fire
+    // input, so state would stay stale and the next render would clobber the value.
+    // Simulate that by running a periodic "render":
+    setInterval(() => {
+      if (controlled.value !== controlledState.value) {
+        // Framework "re-renders" the DOM from state using the native setter
+        nativeInputValueSetter.call(controlled, controlledState.value);
+        lastFrameworkValue = controlledState.value;
+        refreshState();
+      }
+    }, 50);
+
+    // Refresh state UI on any input/change
+    document.querySelectorAll('input, textarea, [contenteditable]').forEach(el => {
+      el.addEventListener('input', refreshState);
+      el.addEventListener('change', refreshState);
+    });
+
+    refreshState();
+  </script>
+</body>
+</html>

@@ -99,7 +99,8 @@ agent-chrome window close t3
 |---|---|
 | `click @eN` | Click element by ref |
 | `click <x> <y>` | Click at viewport coordinates (raw mouse event — passes through iframes, shadow DOM, canvas) |
-| `fill @eN "text"` | Clear field and type text |
+| `fill @eN "text"` | Clear field and type text (verifies result, exits non-zero if value doesn't match) |
+| `fill @eN "text" --append` | Insert text without clearing existing value |
 | `type @eN "text"` | Append text (don't clear first) |
 | `select @eN "value"` | Select dropdown option |
 | `check @eN` | Check checkbox/radio |
