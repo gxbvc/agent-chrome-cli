@@ -1,0 +1,172 @@
+/**
+ * Script mode — run a JS script in Node (NOT in the page) with browser
+ * helpers bound to one CDP connection.
+ *
+ *   agent-chrome run "await open('https://example.com'); return await getTitle()"
+ *
+ * The script body is compiled with AsyncFunction, so top-level `await` works.
+ * Helpers are ordinary async functions: they throw on failure, so a script
+ * stops at the first bad step. Use `eval(js)` to run code inside the page.
+ */
+
+import { getSnapshot, probePageResponsive } from './snapshot.js';
+import { screenshot as capture } from './screenshot.js';
+import { saveRefs } from './refs.js';
+import * as actions from './actions.js';
+
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+
+/**
+ * Build the helper functions exposed to a script.
+ * @param {CDP.Client} client
+ * @param {{port: number, targetId: string, shortId: string, agentId?: string}} ctx
+ * @returns {Record<string, Function>}
+ */
+export function buildHelpers(client, ctx) {
+  const { port, targetId, agentId } = ctx;
+
+  /** Page JS evaluation (named separately so it can be aliased) */
+  const evalPage = (js) => actions.evaluate(client, js);
+
+  const helpers = {
+    /**
+     * Accessibility snapshot. Defaults to interactive+compact; pass
+     * {interactive: false, compact: false} for the full tree.
+     * Refs are saved, so click('@e5') works on the next line.
+     * @returns {Promise<string>} the rendered tree
+     */
+    async snapshot(opts = {}) {
+      const probe = await probePageResponsive(client);
+      if (!probe.responsive) throw new Error(probe.dialogWarning);
+      const { tree, refs } = await getSnapshot(client, { interactive: true, compact: true, ...opts });
+      saveRefs(port, targetId, refs, agentId);
+      return tree;
+    },
+
+    /** click('@e5') or click(420, 312) */
+    async click(refOrX, y) {
+      if (typeof y === 'number' || (y !== undefined && /^-?\d+$/.test(String(y)))) {
+        return actions.clickAt(client, parseInt(String(refOrX), 10), parseInt(String(y), 10));
+      }
+      return actions.click(client, port, targetId, String(refOrX), agentId);
+    },
+
+    /** fill('@e3', 'text', {append: true}) — throws if the value doesn't land */
+    async fill(ref, text, opts = {}) {
+      const r = await actions.fill(client, port, targetId, String(ref), text ?? '', agentId, opts);
+      if (!r.verified) {
+        throw new Error(
+          `fill not verified for ${ref}: expected ${JSON.stringify(r.expected)}, ` +
+          `got ${JSON.stringify(r.after)} (before ${JSON.stringify(r.before)}, method ${r.method})`
+        );
+      }
+      return r;
+    },
+
+    /** type('@e3', 'text') — append without clearing */
+    type: (ref, text) => actions.type(client, port, targetId, String(ref), text ?? '', agentId),
+
+    select: (ref, value) => actions.select(client, port, targetId, String(ref), value, agentId),
+    check: (ref) => actions.check(client, port, targetId, String(ref), agentId),
+    uncheck: (ref) => actions.uncheck(client, port, targetId, String(ref), agentId),
+    focus: (ref) => actions.focus(client, port, targetId, String(ref), agentId),
+    hover: (ref) => actions.hover(client, port, targetId, String(ref), agentId),
+
+    /** upload('@e3', '/path/a.png') or upload('@e3', ['/a.png', '/b.png']) */
+    upload: (ref, files) =>
+      actions.upload(client, port, targetId, String(ref), Array.isArray(files) ? files : [files], agentId),
+
+    press: (key) => actions.press(client, key),
+    scroll: (direction = 'down', amount = 400) => actions.scroll(client, direction, amount),
+    scrollIntoView: (ref) => actions.scrollIntoView(client, port, targetId, String(ref), agentId),
+
+    open: (url) => actions.navigate(client, url),
+    back: () => actions.goBack(client),
+    forward: () => actions.goForward(client),
+    reload: () => actions.reload(client),
+
+    wait: (ms = 1000) => actions.wait(ms),
+    getUrl: () => actions.getUrl(client),
+    getTitle: () => actions.getTitle(client),
+
+    /** Run JavaScript inside the page and return its value */
+    eval: evalPage,
+    evalPage,
+
+    /**
+     * screenshot(), screenshot('/tmp/x.png'), screenshot({full: true}),
+     * screenshot('/tmp/x.png', {annotate: true}) → returns the saved path
+     */
+    async screenshot(pathOrOpts, maybeOpts) {
+      const savePath = typeof pathOrOpts === 'string' ? pathOrOpts : undefined;
+      const opts = (typeof pathOrOpts === 'object' && pathOrOpts !== null ? pathOrOpts : maybeOpts) || {};
+      const { path } = await capture(client, savePath, {
+        fullPage: opts.fullPage ?? opts.full ?? false,
+        annotate: !!opts.annotate,
+        grid: !!opts.grid,
+        gridSize: opts.gridSize || 50,
+      });
+      return path;
+    },
+
+    /** Raw CDP escape hatch: cdp('Page.handleJavaScriptDialog', {accept: true}) */
+    cdp: (method, params = {}, sessionId) => client.send(method, params, sessionId),
+
+    /** Print a line to stdout */
+    log: (...parts) => { console.log(...parts); },
+  };
+
+  return helpers;
+}
+
+/**
+ * Compile and run a script with the browser helpers in scope.
+ * A bare expression (`await getTitle()`) is treated as the return value.
+ * If the script returns a value, it is printed.
+ *
+ * @param {CDP.Client} client
+ * @param {{port: number, targetId: string, shortId: string, agentId?: string}} ctx
+ * @param {string} source
+ * @returns {Promise<any>} the script's return value
+ */
+export async function runScript(client, ctx, source) {
+  const helpers = buildHelpers(client, ctx);
+  let names = Object.keys(helpers);
+
+  const compile = (body) => {
+    try {
+      return new AsyncFunction(...names, body);
+    } catch (err) {
+      // A "use strict" script can't bind a parameter named `eval` — drop it
+      // and let the script use evalPage() instead.
+      if (err instanceof SyntaxError && /eval or arguments/.test(err.message) && names.includes('eval')) {
+        names = names.filter(n => n !== 'eval');
+        return new AsyncFunction(...names, body);
+      }
+      throw err;
+    }
+  };
+
+  // Try the script as a single expression first so `run "await getTitle()"`
+  // prints something. Falls back to a plain statement body.
+  let fn;
+  try {
+    fn = compile(`return (${source}\n);`);
+  } catch {
+    try {
+      fn = compile(source);
+    } catch (err) {
+      throw new Error(`Script syntax error: ${err.message || String(err)}`);
+    }
+  }
+
+  const result = await fn(...names.map(n => helpers[n]));
+
+  if (result !== undefined) {
+    console.log(typeof result === 'object' && result !== null
+      ? JSON.stringify(result, null, 2)
+      : String(result));
+  }
+
+  return result;
+}

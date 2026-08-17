@@ -16,6 +16,20 @@ export async function listTargets(port) {
 }
 
 /**
+ * Enable a domain without blocking forever. A page whose JS thread is stuck
+ * (native dialog, runaway script) never answers `enable`, and waiting on it
+ * burns the whole process timeout before any command runs. Give up after
+ * `ms` and let the command report the real problem instead.
+ */
+function softEnable(promise, ms = 2000) {
+  promise.catch(() => {}); // the enable may reject later; never let it go unhandled
+  return Promise.race([
+    promise.catch(() => {}),
+    new Promise(resolve => setTimeout(resolve, ms).unref()),
+  ]);
+}
+
+/**
  * Connect to a specific tab by its CDP target ID.
  * @param {number} port
  * @param {string} targetId - Full CDP target ID
@@ -23,10 +37,13 @@ export async function listTargets(port) {
  */
 export async function connectToTarget(port, targetId) {
   const client = await CDP({ port, target: targetId });
-  // Enable the domains we need
-  await client.Page.enable();
-  await client.DOM.enable();
-  await client.Runtime.enable();
+  // Enable the domains we need. These are best-effort: an unresponsive page
+  // is diagnosed by the command itself (see probePageResponsive).
+  await Promise.all([
+    softEnable(client.Page.enable()),
+    softEnable(client.DOM.enable()),
+    softEnable(client.Runtime.enable()),
+  ]);
   return client;
 }
 

@@ -13,9 +13,28 @@ Read only the one you need.
 
 ## When to read
 
-Start with a `screenshot --annotate` and the default commands. Only open one of
-these when the default approach fails — e.g. "clicked the dropdown trigger but
-no options appeared" (→ dropdowns.md), "fill succeeded but the form didn't
-update" (→ shadow-dom.md).
+Start with `snapshot` (interactive + compact by default) or
+`screenshot --annotate` and the default commands. Only open one of these when
+the default approach fails — e.g. "clicked the dropdown trigger but no options
+appeared" (→ dropdowns.md), "fill succeeded but the form didn't update"
+(→ shadow-dom.md).
+
+## Scripting the recipes
+
+These notes show single commands for clarity. Once a recipe works, fold it into
+one `batch` (list of CLI commands) or `run` (JS with helpers) call — see the
+[AGENTS.md](../AGENTS.md) quickstart. Sticky UIs usually need a poll loop, which
+`run` gives you directly:
+
+```bash
+agent-chrome run <<'JS'
+await click("@e5");
+for (let i = 0; i < 10; i++) {
+  if (await eval("!!document.querySelector('[role=listbox]')")) break;
+  await wait(300);
+}
+return await snapshot();
+JS
+```
 
 If you learn something non-obvious and reusable, add a short note here.

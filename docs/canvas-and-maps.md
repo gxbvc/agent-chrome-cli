@@ -5,7 +5,7 @@ entire UI is one element from the AX tree's perspective.
 
 ## Symptom
 
-- `snapshot -ic` shows a single `canvas` node and nothing else useful.
+- `snapshot` shows a single `canvas` node and nothing else useful.
 - No refs for the things you can clearly see (pins, shapes, buttons drawn on
   the canvas).
 
@@ -23,9 +23,13 @@ For multi-step interactions (drag to pan a map, select a shape), use the raw
 CDP mouse events:
 
 ```bash
-agent-chrome cdp Input.dispatchMouseEvent --params '{"type":"mousePressed","x":500,"y":400,"button":"left","clickCount":1}'
-agent-chrome cdp Input.dispatchMouseEvent --params '{"type":"mouseMoved","x":700,"y":400,"button":"left"}'
-agent-chrome cdp Input.dispatchMouseEvent --params '{"type":"mouseReleased","x":700,"y":400,"button":"left","clickCount":1}'
+agent-chrome run <<'JS'
+const drag = (type, x) => cdp("Input.dispatchMouseEvent",
+  {type, x, y: 400, button: "left", clickCount: 1});
+await drag("mousePressed", 500);
+await drag("mouseMoved", 700);
+await drag("mouseReleased", 700);
+JS
 ```
 
 ## Gotcha

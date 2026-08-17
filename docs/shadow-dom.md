@@ -6,7 +6,7 @@ systems) render their content inside a closed or open shadow root that
 
 ## Symptom
 
-- `snapshot -ic` doesn't show the button/input you can clearly see on screen.
+- `snapshot` doesn't show the button/input you can clearly see on screen.
 - The page's own DOM shows `<my-widget></my-widget>` with nothing inside in
   devtools' Elements pane unless you expand `#shadow-root`.
 
@@ -24,8 +24,11 @@ agent-chrome click 420 312
 For form fields inside shadow DOM, use `eval` to pierce the root:
 
 ```bash
-agent-chrome eval "document.querySelector('my-widget').shadowRoot.querySelector('input').value = 'hello'"
-agent-chrome eval "document.querySelector('my-widget').shadowRoot.querySelector('input').dispatchEvent(new Event('input', {bubbles:true}))"
+agent-chrome eval "
+  const el = document.querySelector('my-widget').shadowRoot.querySelector('input');
+  el.value = 'hello';
+  el.dispatchEvent(new Event('input', {bubbles:true}));
+"
 ```
 
 The `dispatchEvent` line is almost always required — React/Vue/etc. don't

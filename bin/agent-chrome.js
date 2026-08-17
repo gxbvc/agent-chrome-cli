@@ -5,6 +5,8 @@
  *
  * Usage:
  *   agent-chrome tabs                         List all tabs
+ *   agent-chrome [--tab t1] batch             Many commands, one connection
+ *   agent-chrome [--tab t1] run "<js>"        JS script with browser helpers
  *   agent-chrome [--tab t1] snapshot [-ic]    Accessibility snapshot
  *   agent-chrome [--tab t1] click @e5         Click element
  *   agent-chrome [--tab t1] fill @e3 "text"   Clear and fill
@@ -14,12 +16,13 @@
 
 import { getTabs, resolveTab } from '../src/tabs.js';
 import { connectToTarget, createTab, closeTab, createWindow, closeWindow } from '../src/connection.js';
-import { getSnapshot } from '../src/snapshot.js';
+import { getSnapshot, probePageResponsive, getFrameSummary } from '../src/snapshot.js';
 import { saveRefs, saveTabMap, loadTabMap } from '../src/refs.js';
-import { screenshot } from '../src/screenshot.js';
 import * as actions from '../src/actions.js';
 import * as network from '../src/network.js';
 import * as consoleMon from '../src/console-log.js';
+import { runBatch, runStep } from '../src/batch.js';
+import { runScript } from '../src/run.js';
 import { readFile } from 'node:fs/promises';
 
 // ── Parse arguments ──────────────────────────────────────────────────
@@ -29,6 +32,7 @@ let port = parseInt(process.env.AGENT_CHROME_PORT || '9222', 10);
 let tabArg = undefined;
 let agentId = process.env.AGENT_CHROME_ID || undefined;
 let timeout = parseInt(process.env.AGENT_CHROME_TIMEOUT || '30', 10); // seconds
+let timeoutSet = process.env.AGENT_CHROME_TIMEOUT !== undefined;
 
 // Extract --port, --tab, and --agent-id flags
 const positional = [];
@@ -41,6 +45,7 @@ for (let i = 0; i < args.length; i++) {
     agentId = args[++i];
   } else if (args[i] === '--timeout') {
     timeout = parseInt(args[++i], 10);
+    timeoutSet = true;
   } else if (args[i].startsWith('--port=')) {
     port = parseInt(args[i].split('=')[1], 10);
   } else if (args[i].startsWith('--tab=')) {
@@ -49,6 +54,7 @@ for (let i = 0; i < args.length; i++) {
     agentId = args[i].split('=')[1];
   } else if (args[i].startsWith('--timeout=')) {
     timeout = parseInt(args[i].split('=')[1], 10);
+    timeoutSet = true;
   } else {
     positional.push(args[i]);
   }
@@ -57,12 +63,38 @@ for (let i = 0; i < args.length; i++) {
 const command = positional[0];
 const restArgs = positional.slice(1);
 
+// A batch/script is many steps in one process — 30s is a footgun there.
+if (!timeoutSet && (command === 'batch' || command === 'run')) timeout = 300;
+
 // ── Help ─────────────────────────────────────────────────────────────
 
 if (!command || command === '--help' || command === '-h' || command === 'help') {
   console.log(`agent-chrome — interact with your running Chrome via CDP
 
 Usage: agent-chrome [--port <port>] [--tab <id>] <command> [args]
+
+Batch & Scripts (many steps, ONE CDP connection — start here):
+  batch                         Run commands from stdin, one per line
+  batch --file <path>           Run commands from a file
+  batch $'click @e1\\nwait 500'  Run inline commands (newline-separated)
+  run "<js>"                    Run a JS script with browser helpers
+  run --file <path>             Run a JS script from a file
+  run                           Run a JS script from stdin
+
+  Batch lines are normal commands below; # comments and blank lines are
+  skipped. A failing step prints "step N: <line>: <why>" and exits 1.
+  Script helpers: snapshot click fill type select check uncheck focus hover
+  upload press scroll scrollIntoView open back forward reload wait getUrl
+  getTitle eval screenshot cdp log. Top-level await works; a returned value
+  is printed.
+
+    agent-chrome --tab t1 batch <<'EOF'
+    open https://example.com
+    snapshot
+    click @e5
+    EOF
+
+    agent-chrome --tab t1 run 'await open("https://example.com"); return await getTitle()'
 
 Tab Management:
   tabs                          List all Chrome tabs with short IDs
@@ -72,10 +104,17 @@ Tab Management:
   window close [id]             Close window containing tab id (default: current)
 
 Snapshots:
-  snapshot                      Accessibility tree with refs
+  snapshot                      Accessibility tree with refs (defaults to -ic)
   snapshot -i, --interactive    Only interactive elements
   snapshot -c, --compact        Remove empty structural elements
-  snapshot -ic                  Both interactive and compact
+  snapshot -f, --full           Whole tree, not just interactive elements
+  snapshot --no-compact         Keep empty structural elements
+  snapshot -d, --depth <n>      Limit tree depth
+  snapshot --max-chars <n>      Character budget before truncating (default: 15000)
+  snapshot --no-truncate        Print the whole tree, however large
+                                Oversized trees are saved to
+                                ~/.agent-chrome/cache/snapshots/ and the path is
+                                printed in the truncation footer.
 
 Interactions:
   click @eN                     Click element by ref
@@ -144,7 +183,8 @@ Options:
   --port, -p <port>             Chrome debug port (default: 9222, or AGENT_CHROME_PORT)
   --tab, -t <id>                Target tab (e.g., t1). Omit to use last-used tab.
   --agent-id <id>               Isolate cache for parallel agents (or AGENT_CHROME_ID env)
-  --timeout <seconds>           Process timeout (default: 30, or AGENT_CHROME_TIMEOUT env)
+  --timeout <seconds>           Process timeout (default: 30, 300 for batch/run,
+                                or AGENT_CHROME_TIMEOUT env)
   --help, -h                    Show this help
 
 Prerequisites:
@@ -191,31 +231,40 @@ async function main() {
     const { targetId, shortId } = await resolveTab(port, tabArg, agentId);
     const client = await connectToTarget(port, targetId);
 
+    const ctx = { port, targetId, shortId, agentId };
+
     try {
       switch (command) {
+        case 'batch': return await cmdBatch(client, ctx);
+        case 'run': return await cmdRun(client, ctx);
         case 'snapshot': return await cmdSnapshot(client, targetId, shortId);
-        case 'screenshot': return await cmdScreenshot(client);
-        case 'click': return await cmdClick(client, targetId);
-        case 'fill': return await cmdFill(client, targetId);
-        case 'type': return await cmdType(client, targetId);
-        case 'select': return await cmdSelect(client, targetId);
-        case 'check': return await cmdCheck(client, targetId);
-        case 'uncheck': return await cmdUncheck(client, targetId);
-        case 'focus': return await cmdFocus(client, targetId);
-        case 'hover': return await cmdHover(client, targetId);
-        case 'press': return await cmdPress(client);
-        case 'upload': return await cmdUpload(client, targetId);
-        case 'scroll': return await cmdScroll(client);
-        case 'scrollintoview': return await cmdScrollIntoView(client, targetId);
         case 'emulate': return await cmdEmulate(client);
-        case 'open': return await cmdOpen(client);
-        case 'back': return await cmdBack(client);
-        case 'forward': return await cmdForward(client);
-        case 'reload': return await cmdReload(client);
-        case 'eval': case 'exec': case 'evaluate': return await cmdEval(client);
         case 'cdp': return await cmdCdp(client);
-        case 'get': return await cmdGet(client);
-        case 'wait': return await cmdWait();
+
+        // Everything else shares its implementation with batch steps, so a
+        // single command and a batch line print exactly the same thing.
+        case 'screenshot':
+        case 'click':
+        case 'fill':
+        case 'type':
+        case 'select':
+        case 'check':
+        case 'uncheck':
+        case 'focus':
+        case 'hover':
+        case 'press':
+        case 'upload':
+        case 'scroll':
+        case 'scrollintoview':
+        case 'open':
+        case 'back':
+        case 'forward':
+        case 'reload':
+        case 'eval': case 'exec': case 'evaluate':
+        case 'get':
+        case 'wait':
+          return await cmdStep(client, ctx, command);
+
         default:
           error(`Unknown command: ${command}. Run 'agent-chrome --help' for usage.`);
       }
@@ -242,28 +291,53 @@ async function cmdTabs() {
 }
 
 async function cmdSnapshot(client, targetId, shortId) {
-  // Parse snapshot flags
-  let interactive = false;
-  let compact = false;
+  // Parse snapshot flags. With no mode flags the default is -ic (interactive +
+  // compact) — the smallest useful view. --full opts back into the whole tree.
+  let interactive = undefined;
+  let compact = undefined;
   let maxDepth = undefined;
+  let maxChars = undefined;
 
-  for (const arg of restArgs) {
+  for (let i = 0; i < restArgs.length; i++) {
+    const arg = restArgs[i];
     if (arg === '-i' || arg === '--interactive') interactive = true;
     else if (arg === '-c' || arg === '--compact') compact = true;
     else if (arg === '-ic' || arg === '-ci') { interactive = true; compact = true; }
-    else if (arg === '-d' || arg === '--depth') { /* next arg is depth */ }
-    else if (/^\d+$/.test(arg) && restArgs[restArgs.indexOf(arg) - 1]?.match(/^(-d|--depth)$/)) {
-      maxDepth = parseInt(arg, 10);
-    }
+    else if (arg === '-f' || arg === '--full') interactive = false;
+    else if (arg === '--no-compact') compact = false;
+    else if (arg === '--no-truncate') maxChars = 0;
+    else if (arg === '-d' || arg === '--depth') maxDepth = parseInt(restArgs[++i], 10);
+    else if (arg.startsWith('--depth=')) maxDepth = parseInt(arg.split('=')[1], 10);
+    else if (arg === '--max-chars') maxChars = parseInt(restArgs[++i], 10);
+    else if (arg.startsWith('--max-chars=')) maxChars = parseInt(arg.split('=')[1], 10);
+    else error(`Unknown snapshot flag: ${arg}. Run 'agent-chrome --help' for usage.`);
   }
 
-  // Handle -d N
-  const dIdx = restArgs.findIndex(a => a === '-d' || a === '--depth');
-  if (dIdx !== -1 && restArgs[dIdx + 1]) {
-    maxDepth = parseInt(restArgs[dIdx + 1], 10);
+  if (maxDepth !== undefined && isNaN(maxDepth)) error(`Invalid --depth value. Usage: snapshot -d <n>`);
+  if (maxChars !== undefined && isNaN(maxChars)) error(`Invalid --max-chars value. Usage: snapshot --max-chars <n>`);
+
+  // No mode flags at all → interactive + compact
+  if (interactive === undefined && compact === undefined) {
+    interactive = true;
+    compact = true;
+  }
+  // --full keeps compact on unless it was turned off explicitly
+  if (interactive === false && compact === undefined) compact = true;
+
+  // A native dialog blocks the JS thread — getFullAXTree would hang until the
+  // process timeout, so probe first and tell the agent how to clear it.
+  const probe = await probePageResponsive(client);
+  if (!probe.responsive) {
+    console.error(probe.dialogWarning);
+    process.exit(1);
   }
 
-  const { tree, refs } = await getSnapshot(client, { interactive, compact, maxDepth });
+  const { tree, refs, truncated } = await getSnapshot(client, {
+    interactive: !!interactive,
+    compact: !!compact,
+    maxDepth,
+    maxChars,
+  });
 
   // Save refs for subsequent commands
   saveRefs(port, targetId, refs, agentId);
@@ -272,7 +346,15 @@ async function cmdSnapshot(client, targetId, shortId) {
   const url = await actions.getUrl(client);
 
   console.log(`[${shortId}] ${url}`);
-  console.log(tree);
+  console.log(tree); // truncation footer, if any, is part of the tree
+
+  // The default view hides text — say so, or a content-only page reads as blank
+  if (tree === '(empty page)' && interactive) {
+    console.log('(no interactive elements — run `snapshot --full` to see page text)');
+  }
+
+  const frameSummary = await getFrameSummary(client);
+  if (frameSummary) console.log(`\n${frameSummary}`);
 
   // Stats
   const refCount = Object.keys(refs).length;
@@ -282,237 +364,71 @@ async function cmdSnapshot(client, targetId, shortId) {
     ].includes(r.role)
   ).length;
   const tokens = Math.ceil(tree.length / 4);
-  console.log(`\n${refCount} refs (${interactiveCount} interactive), ~${tokens} tokens`);
+  const trunc = truncated ? ', truncated' : '';
+  console.log(`\n${refCount} refs (${interactiveCount} interactive), ~${tokens} tokens${trunc}`);
 }
 
-async function cmdScreenshot(client) {
-  const fullPage = restArgs.includes('--full') || restArgs.includes('-f');
-  const annotate = restArgs.includes('--annotate');
+/**
+ * Run one command through the shared batch step runner and print its output.
+ */
+async function cmdStep(client, ctx, cmd) {
+  const lines = await runStep({ client, ...ctx }, cmd, restArgs);
+  for (const line of lines) console.log(line);
+}
 
-  // --grid [N] or --grid=N
-  let grid = false;
-  let gridSize = 50;
+async function cmdBatch(client, ctx) {
+  const source = await readCommandSource('batch', '\n');
+  await runBatch(client, ctx, source.split('\n'));
+}
+
+async function cmdRun(client, ctx) {
+  const source = await readCommandSource('run', ' ');
+  await runScript(client, ctx, source);
+}
+
+/**
+ * Read a batch/script body from --file, inline args, or stdin.
+ * @param {string} cmd - 'batch' or 'run' (used in error messages)
+ * @param {string} joiner - how to join inline positional args
+ */
+async function readCommandSource(cmd, joiner) {
+  let filePath;
+  const inline = [];
+
   for (let i = 0; i < restArgs.length; i++) {
     const a = restArgs[i];
-    if (a === '--grid') {
-      grid = true;
-      const next = restArgs[i + 1];
-      if (next && /^\d+$/.test(next)) {
-        gridSize = parseInt(next, 10);
-      }
-    } else if (a.startsWith('--grid=')) {
-      grid = true;
-      const val = a.slice('--grid='.length);
-      if (/^\d+$/.test(val)) gridSize = parseInt(val, 10);
-    }
-  }
-
-  // Path is any positional arg that isn't a flag and isn't the numeric grid size
-  const gridIdx = restArgs.indexOf('--grid');
-  const savePath = restArgs.filter((a, i) => {
-    if (a.startsWith('-')) return false;
-    // Skip the numeric arg immediately after --grid
-    if (gridIdx !== -1 && i === gridIdx + 1 && /^\d+$/.test(a)) return false;
-    return true;
-  })[0] || undefined;
-
-  const { path, annotations } = await screenshot(client, savePath, { fullPage, annotate, grid, gridSize });
-  console.log(path);
-  if (annotations && annotations.length > 0) {
-    console.log(`\n${annotations.length} annotated elements:`);
-    for (const a of annotations) {
-      const name = a.name ? ` "${a.name}"` : '';
-      const cx = Math.round(a.box.x + a.box.width / 2);
-      const cy = Math.round(a.box.y + a.box.height / 2);
-      console.log(`  @e${a.number}  ${a.role}${name}  (${cx}, ${cy})`);
-    }
-  }
-}
-
-async function cmdClick(client, targetId) {
-  const a = restArgs[0];
-  const b = restArgs[1];
-
-  // Coordinate form: click <x> <y>
-  if (a && b && /^-?\d+$/.test(a) && /^-?\d+$/.test(b)) {
-    const { x, y } = await actions.clickAt(client, parseInt(a, 10), parseInt(b, 10));
-    console.log(`✓ Clicked at (${x}, ${y})`);
-    return;
-  }
-
-  requireArg(a, 'click', '@eN | <x> <y>');
-  const result = await actions.click(client, port, targetId, a, agentId);
-  console.log(`✓ Clicked ${result.role} "${result.name || ''}"`);
-}
-
-async function cmdFill(client, targetId) {
-  // Extract --append flag from restArgs (may appear before or after positionals)
-  let append = false;
-  const positional = [];
-  for (const a of restArgs) {
-    if (a === '--append' || a === '-a') append = true;
-    else positional.push(a);
-  }
-
-  requireArg(positional[0], 'fill', '@eN "text" [--append]');
-  requireArg(positional[1], 'fill', '@eN "text" [--append]');
-  const refArg = positional[0];
-  const text = positional.slice(1).join(' ');
-
-  const result = await actions.fill(client, port, targetId, refArg, text, agentId, { append });
-
-  if (!result.verified) {
-    console.error(`✗ Fill not verified for ${refArg}`);
-    console.error(`  expected: ${JSON.stringify(result.expected)}`);
-    console.error(`  actual:   ${JSON.stringify(result.after)}`);
-    console.error(`  before:   ${JSON.stringify(result.before)}`);
-    console.error(`  method:   ${result.method}`);
-    process.exit(1);
-  }
-
-  const verb = append ? 'Appended to' : 'Filled';
-  const note = result.method === 'setter-fallback' ? ' (setter-fallback)' : '';
-  console.log(`✓ ${verb} ${refArg} with "${result.after}"${note}`);
-}
-
-async function cmdType(client, targetId) {
-  requireArg(restArgs[0], 'type', '@eN "text"');
-  requireArg(restArgs[1], 'type', '@eN "text"');
-  const result = await actions.type(client, port, targetId, restArgs[0], restArgs.slice(1).join(' '), agentId);
-  console.log(`✓ Typed "${result.text}" into ${restArgs[0]}`);
-}
-
-async function cmdSelect(client, targetId) {
-  requireArg(restArgs[0], 'select', '@eN "value"');
-  requireArg(restArgs[1], 'select', '@eN "value"');
-  const result = await actions.select(client, port, targetId, restArgs[0], restArgs.slice(1).join(' '), agentId);
-  if (result.note) console.log(`ℹ ${result.note}`);
-  else console.log(`✓ Selected "${result.selected}" (value: ${result.value})`);
-}
-
-async function cmdCheck(client, targetId) {
-  requireArg(restArgs[0], 'check', '@eN');
-  await actions.check(client, port, targetId, restArgs[0], agentId);
-  console.log(`✓ Checked ${restArgs[0]}`);
-}
-
-async function cmdUncheck(client, targetId) {
-  requireArg(restArgs[0], 'uncheck', '@eN');
-  await actions.uncheck(client, port, targetId, restArgs[0], agentId);
-  console.log(`✓ Unchecked ${restArgs[0]}`);
-}
-
-async function cmdUpload(client, targetId) {
-  requireArg(restArgs[0], 'upload', '@eN <file1> [file2] ...');
-  requireArg(restArgs[1], 'upload', '@eN <file1> [file2] ...');
-  const filePaths = restArgs.slice(1);
-  const result = await actions.upload(client, port, targetId, restArgs[0], filePaths, agentId);
-  const names = result.uploaded.map(f => f.split('/').pop());
-  console.log(`✓ Uploaded ${names.length} file${names.length > 1 ? 's' : ''}: ${names.join(', ')}`);
-}
-
-async function cmdFocus(client, targetId) {
-  requireArg(restArgs[0], 'focus', '@eN');
-  await actions.focus(client, port, targetId, restArgs[0], agentId);
-  console.log(`✓ Focused ${restArgs[0]}`);
-}
-
-async function cmdHover(client, targetId) {
-  requireArg(restArgs[0], 'hover', '@eN');
-  await actions.hover(client, port, targetId, restArgs[0], agentId);
-  console.log(`✓ Hovered ${restArgs[0]}`);
-}
-
-async function cmdPress(client) {
-  requireArg(restArgs[0], 'press', '<key>');
-  const result = await actions.press(client, restArgs[0]);
-  console.log(`✓ Pressed ${result.pressed}`);
-}
-
-async function cmdScroll(client) {
-  const dir = restArgs[0] || 'down';
-  const amount = restArgs[1] ? parseInt(restArgs[1], 10) : 400;
-  const result = await actions.scroll(client, dir, amount);
-  console.log(`✓ Scrolled ${result.scrolled} ${result.amount}px`);
-}
-
-async function cmdScrollIntoView(client, targetId) {
-  requireArg(restArgs[0], 'scrollintoview', '@eN');
-  await actions.scrollIntoView(client, port, targetId, restArgs[0], agentId);
-  console.log(`✓ Scrolled ${restArgs[0]} into view`);
-}
-
-async function cmdOpen(client) {
-  requireArg(restArgs[0], 'open', '<url>');
-  const result = await actions.navigate(client, restArgs[0]);
-  console.log(`✓ Navigated to ${result.navigated}`);
-}
-
-async function cmdBack(client) {
-  await actions.goBack(client);
-  const url = await actions.getUrl(client);
-  console.log(`✓ Back → ${url}`);
-}
-
-async function cmdForward(client) {
-  await actions.goForward(client);
-  const url = await actions.getUrl(client);
-  console.log(`✓ Forward → ${url}`);
-}
-
-async function cmdReload(client) {
-  await actions.reload(client);
-  console.log(`✓ Reloaded`);
-}
-
-async function cmdEval(client) {
-  let filePath;
-  const jsParts = [];
-
-  for (let i = 0; i < restArgs.length; i++) {
-    const arg = restArgs[i];
-    if (arg === '--file') {
+    if (a === '--file') {
       filePath = restArgs[++i];
-      if (!filePath) {
-        error(`Missing file path. Usage: agent-chrome eval --file <path>`);
-      }
-    } else if (arg.startsWith('--file=')) {
-      filePath = arg.slice('--file='.length);
-      if (!filePath) {
-        error(`Missing file path. Usage: agent-chrome eval --file <path>`);
-      }
+      if (!filePath) error(`Missing file path. Usage: agent-chrome ${cmd} --file <path>`);
+    } else if (a.startsWith('--file=')) {
+      filePath = a.slice('--file='.length);
+      if (!filePath) error(`Missing file path. Usage: agent-chrome ${cmd} --file <path>`);
     } else {
-      jsParts.push(arg);
+      inline.push(a);
     }
   }
 
-  let expr;
   if (filePath) {
     try {
-      expr = await readFile(filePath, 'utf8');
+      return await readFile(filePath, 'utf8');
     } catch (err) {
-      error(`Failed to read JS file "${filePath}": ${err.message || String(err)}`);
+      error(`Failed to read ${cmd} file "${filePath}": ${err.message || String(err)}`);
     }
-  } else {
-    requireArg(jsParts[0], 'eval', '<javascript>');
-    expr = jsParts.join(' ');
   }
 
-  const result = await actions.evaluate(client, expr);
-  if (result !== undefined) {
-    console.log(typeof result === 'object' ? JSON.stringify(result, null, 2) : String(result));
-  }
-}
+  if (inline.length > 0) return inline.join(joiner);
 
-async function cmdGet(client) {
-  const what = restArgs[0];
-  if (what === 'url') {
-    console.log(await actions.getUrl(client));
-  } else if (what === 'title') {
-    console.log(await actions.getTitle(client));
-  } else {
-    error(`Unknown get target: ${what}. Use 'url' or 'title'.`);
+  if (process.stdin.isTTY) {
+    error(`No input. Pipe it on stdin, pass it inline, or use: agent-chrome ${cmd} --file <path>`);
   }
+
+  const chunks = [];
+  for await (const chunk of process.stdin) chunks.push(chunk);
+  const stdin = Buffer.concat(chunks).toString('utf8');
+  if (!stdin.trim()) {
+    error(`Empty input on stdin. Usage: agent-chrome ${cmd} --file <path>`);
+  }
+  return stdin;
 }
 
 async function cmdCdp(client) {
@@ -557,7 +473,7 @@ async function cmdEmulate(client) {
   if (!arg0) {
     // No args — default mobile
     const result = await actions.emulate(client, 'mobile', null, null);
-    console.log(`✓ Emulating ${result.emulating} (${result.width}×${result.height} @${result.scale}x)`);
+    console.log(`ok Emulating ${result.emulating} (${result.width}×${result.height} @${result.scale}x)`);
     return;
   }
 
@@ -567,7 +483,7 @@ async function cmdEmulate(client) {
     const maybeHeight = parseInt(arg1, 10);
     if (!isNaN(maybeHeight)) {
       const result = await actions.emulate(client, null, maybeWidth, maybeHeight);
-      console.log(`✓ Emulating ${result.width}×${result.height} @${result.scale}x`);
+      console.log(`ok Emulating ${result.width}×${result.height} @${result.scale}x`);
       return;
     }
   }
@@ -576,16 +492,10 @@ async function cmdEmulate(client) {
   const device = restArgs.join(' ');
   const result = await actions.emulate(client, device, null, null);
   if (result.width) {
-    console.log(`✓ Emulating ${result.emulating} (${result.width}×${result.height} @${result.scale}x)`);
+    console.log(`ok Emulating ${result.emulating} (${result.width}×${result.height} @${result.scale}x)`);
   } else {
-    console.log(`✓ ${result.emulating}`);
+    console.log(`ok ${result.emulating}`);
   }
-}
-
-async function cmdWait() {
-  const ms = parseInt(restArgs[0] || '1000', 10);
-  await actions.wait(ms);
-  console.log(`✓ Waited ${ms}ms`);
 }
 
 async function cmdTab() {
@@ -602,7 +512,7 @@ async function cmdTab() {
       map.__last = newTab.shortId;
       saveTabMap(port, map, agentId);
     }
-    console.log(`✓ Opened new tab ${shortId}${url ? ` → ${url}` : ''}`);
+    console.log(`ok Opened new tab ${shortId}${url ? ` → ${url}` : ''}`);
   } else if (sub === 'close') {
     const closeId = restArgs[1] || tabArg;
     const { tabs, map } = await getTabs(port, agentId);
@@ -629,7 +539,7 @@ async function cmdTab() {
 
     const { success } = await closeTab(port, targetId);
     if (success) {
-      console.log(`✓ Closed tab ${shortId}`);
+      console.log(`ok Closed tab ${shortId}`);
     } else {
       error(`Failed to close tab ${shortId}`);
     }
@@ -651,7 +561,7 @@ async function cmdWindow() {
       map.__last = newTab.shortId;
       saveTabMap(port, map, agentId);
     }
-    console.log(`✓ Opened new window ${shortId}${url ? ` → ${url}` : ''}`);
+    console.log(`ok Opened new window ${shortId}${url ? ` → ${url}` : ''}`);
   } else if (sub === 'close') {
     const closeId = restArgs[1] || tabArg;
     let targetId;
@@ -672,7 +582,7 @@ async function cmdWindow() {
     }
 
     const { closed } = await closeWindow(port, targetId);
-    console.log(`✓ Closed window containing ${shortId} (${closed} tab${closed !== 1 ? 's' : ''} closed)`);
+    console.log(`ok Closed window containing ${shortId} (${closed} tab${closed !== 1 ? 's' : ''} closed)`);
   } else {
     error(`Unknown window subcommand: ${sub}. Use 'window new [url]' or 'window close [id]'.`);
   }
@@ -685,18 +595,18 @@ async function cmdNetwork(targetId) {
     if (result.alreadyRunning) {
       console.log(`ℹ Network collector already running (pid ${result.pid})`);
     } else {
-      console.log(`✓ Network collector started (pid ${result.pid})`);
+      console.log(`ok Network collector started (pid ${result.pid})`);
     }
   } else if (sub === 'stop') {
     const result = network.stopNetworkCollector(port, targetId, agentId);
     if (result.notRunning) {
       console.log('ℹ Network collector is not running');
     } else {
-      console.log(`✓ Network collector stopped (pid ${result.pid})`);
+      console.log(`ok Network collector stopped (pid ${result.pid})`);
     }
   } else if (sub === 'clear') {
     network.clearNetworkData(port, targetId, agentId);
-    console.log('✓ Network data cleared');
+    console.log('ok Network data cleared');
   } else if (sub === 'list') {
     const filters = {};
     for (let i = 1; i < restArgs.length; i++) {
@@ -731,18 +641,18 @@ async function cmdConsole(targetId) {
     if (result.alreadyRunning) {
       console.log(`ℹ Console collector already running (pid ${result.pid})`);
     } else {
-      console.log(`✓ Console collector started (pid ${result.pid})`);
+      console.log(`ok Console collector started (pid ${result.pid})`);
     }
   } else if (sub === 'stop') {
     const result = consoleMon.stopConsoleCollector(port, targetId, agentId);
     if (result.notRunning) {
       console.log('ℹ Console collector is not running');
     } else {
-      console.log(`✓ Console collector stopped (pid ${result.pid})`);
+      console.log(`ok Console collector stopped (pid ${result.pid})`);
     }
   } else if (sub === 'clear') {
     consoleMon.clearConsoleData(port, targetId, agentId);
-    console.log('✓ Console data cleared');
+    console.log('ok Console data cleared');
   } else if (sub === 'list') {
     const filters = {};
     for (let i = 1; i < restArgs.length; i++) {

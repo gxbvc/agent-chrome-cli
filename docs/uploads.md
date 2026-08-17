@@ -6,7 +6,7 @@ button.
 
 ## Symptom
 
-- No `textbox` with `type=file` shows up in `snapshot -i`.
+- No `textbox` with `type=file` shows up in `snapshot`.
 - The visible "Upload" button is a `<button>` or `<label>` that opens the
   system file picker when clicked — no good in a CDP session (picker is
   native).
@@ -22,8 +22,7 @@ NID=$(agent-chrome cdp DOM.querySelector --params "{\"nodeId\":$DOC,\"selector\"
 agent-chrome cdp DOM.setFileInputFiles --params "{\"nodeId\":$NID,\"files\":[\"/absolute/path/to/file.pdf\"]}"
 ```
 
-If `snapshot -i` (without `-c`) surfaces the hidden input, just use the
-wrapped command:
+If `snapshot --full` surfaces the hidden input, just use the wrapped command:
 
 ```bash
 agent-chrome upload @eN /absolute/path/to/file.pdf

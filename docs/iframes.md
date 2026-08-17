@@ -1,12 +1,12 @@
 # iframes
 
-`snapshot -ic` recurses one level into same-origin iframes automatically and
+`snapshot` recurses one level into same-origin iframes automatically and
 inlines their AX tree under the `Iframe` node. You can click/fill refs inside
 the iframe the same way you do top-level refs — no special flags required.
 
 ## Symptom that recursion didn't happen
 
-- `Iframe` line appears with no children below it in the non-compact snapshot.
+- `Iframe` line appears with no children below it in `snapshot --full`.
 - The iframe is cross-origin (Stripe, YouTube, Google sign-in, recaptcha).
 
 ## Recipe for cross-origin iframes

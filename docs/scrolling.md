@@ -7,7 +7,7 @@ that's not the scroller you want.
 ## Symptom
 
 - `scroll down` does nothing — the page looks identical after.
-- An item is clearly "below the fold" but not in `snapshot -ic`.
+- An item is clearly "below the fold" but not in `snapshot`.
 - A modal has its own scrollbar and `scroll down` scrolls the page behind it.
 
 ## Recipe: scrollIntoView for a known ref
@@ -35,7 +35,7 @@ Then wait for new content:
 
 ```bash
 agent-chrome wait 1500
-agent-chrome snapshot -ic
+agent-chrome snapshot
 ```
 
 ## Recipe: virtualized lists
@@ -45,11 +45,15 @@ rows. A row that doesn't exist in the DOM can't be clicked. Scroll until the
 target row renders, then re-snapshot:
 
 ```bash
-for i in 1 2 3 4 5; do
-  agent-chrome eval "document.querySelector('.list-container').scrollBy(0, 800)"
-  agent-chrome wait 300
-  agent-chrome snapshot -ic | grep -q "Target text" && break
-done
+agent-chrome run <<'JS'
+for (let i = 0; i < 5; i++) {
+  const s = await snapshot();
+  if (s.includes("Target text")) return s;
+  await eval("document.querySelector('.list-container').scrollBy(0, 800)");
+  await wait(300);
+}
+throw new Error("row never rendered");
+JS
 ```
 
 ## Gotcha

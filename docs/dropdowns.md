@@ -16,20 +16,22 @@ with ARIA roles and keyboard-driven state machines.
 This is the most reliable pattern and works with nearly every framework.
 
 ```bash
-agent-chrome click @eN                 # trigger the combobox
-agent-chrome fill @eN "united"         # or: type @eN
-agent-chrome press ArrowDown           # highlight first match
-agent-chrome press Enter               # commit
+agent-chrome batch <<'EOF'
+click @eN            # trigger the combobox
+fill @eN "united"    # or: type @eN
+press ArrowDown      # highlight first match
+press Enter          # commit
+EOF
 ```
 
 For options that don't filter by typing, step through them:
 
 ```bash
-agent-chrome click @eN
-agent-chrome press ArrowDown
-agent-chrome press ArrowDown
-agent-chrome press ArrowDown
-agent-chrome press Enter
+agent-chrome run <<'JS'
+await click("@eN");
+for (let i = 0; i < 3; i++) await press("ArrowDown");
+await press("Enter");
+JS
 ```
 
 ## Recipe: click the option
@@ -38,9 +40,11 @@ If keyboard doesn't work, the options are rendered in a portal. Re-snapshot
 after opening the dropdown:
 
 ```bash
-agent-chrome click @eN          # open
-agent-chrome snapshot -ic       # options now have their own refs
-agent-chrome click @e47         # click the option ref
+agent-chrome batch <<'EOF'
+click @eN            # open
+snapshot             # options now have their own refs
+EOF
+agent-chrome click @e47   # click the option ref
 ```
 
 ## Gotcha

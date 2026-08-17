@@ -7,7 +7,23 @@
  *   - paragraph: Some text content
  *   - button "Submit" [ref=e2]
  *   - textbox "Email" [ref=e3]
+ *
+ * Big pages are truncated to keep the output readable; the whole tree is
+ * written to ~/.agent-chrome/cache/snapshots/ and the path is in the footer.
  */
+import { mkdirSync, writeFileSync, readdirSync, unlinkSync } from 'node:fs';
+import { join } from 'node:path';
+import { homedir } from 'node:os';
+import { randomBytes } from 'node:crypto';
+
+/** Default character budget for a printed snapshot (~3.7k tokens) */
+export const DEFAULT_MAX_CHARS = 15000;
+
+/** Max frames listed by getFrameSummary() before it summarizes the rest */
+const MAX_FRAMES_LISTED = 20;
+
+/** Full trees kept in ~/.agent-chrome/cache/snapshots/ before the oldest are dropped */
+const MAX_CACHED_SNAPSHOTS = 50;
 
 /** Roles that are interactive and should get refs */
 const INTERACTIVE_ROLES = new Set([
@@ -272,11 +288,17 @@ function getExtraInfo(node) {
 
 /**
  * Race a promise against a timeout. Rejects with 'timeout' on expiry.
+ * The timer is cleared when the promise settles so the process can exit.
+ * Promise.race attaches handlers to both inputs, so a late rejection from
+ * `promise` never becomes an unhandled rejection.
  */
 function withTimeout(promise, ms) {
+  let timer;
   return Promise.race([
-    promise,
-    new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), ms)),
+    Promise.resolve(promise).finally(() => clearTimeout(timer)),
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('timeout')), ms);
+    }),
   ]);
 }
 
@@ -322,22 +344,234 @@ async function fetchIframeSubtree(client, backendNodeId) {
   }
 }
 
+// ── Truncation ──────────────────────────────────────────────────────
+
+/**
+ * Truncate a rendered tree at a line boundary and append a footer telling the
+ * agent what was cut and where to read the rest. Pure — does no I/O.
+ * @param {string} text - Full rendered tree
+ * @param {number} maxChars - Character budget. Falsy or Infinity disables truncation.
+ * @param {string} [fullPath] - Path the full tree was written to (shown in footer)
+ * @returns {{tree: string, truncated: boolean, originalLength?: number}}
+ */
+export function truncateTree(text, maxChars = DEFAULT_MAX_CHARS, fullPath) {
+  if (!maxChars || !Number.isFinite(maxChars) || text.length <= maxChars) {
+    return { tree: text, truncated: false };
+  }
+
+  // Cut at the last newline inside the budget so we never split a tree line.
+  let cut = text.lastIndexOf('\n', maxChars);
+  if (cut <= 0) cut = maxChars; // single huge line — hard cut
+  const kept = text.slice(0, cut);
+
+  const keptLines = kept.split('\n').length;
+  const totalLines = text.split('\n').length;
+
+  const footer = [
+    `\n… truncated: ${keptLines} of ${totalLines} lines (${kept.length} of ${text.length} chars)`,
+  ];
+  if (fullPath) footer.push(`Full tree: ${fullPath}  (refs past the cut still work)`);
+  footer.push('Narrow it with `snapshot -i`, `snapshot -d <depth>`, or print everything with `snapshot --no-truncate`.');
+
+  return {
+    tree: kept + '\n' + footer.join('\n'),
+    truncated: true,
+    originalLength: text.length,
+  };
+}
+
+/**
+ * Write the full tree to the snapshot cache. Returns the path, or null if the
+ * write fails (a failed cache write must never break the snapshot itself).
+ * @param {string} text
+ * @param {string} [dir] - Override the cache directory (used by tests)
+ * @returns {string|null}
+ */
+function saveFullSnapshot(text, dir) {
+  try {
+    const target = dir || join(homedir(), '.agent-chrome', 'cache', 'snapshots');
+    mkdirSync(target, { recursive: true });
+    // 2026-08-10T14-32-05-812Z-a1b2c3.txt — millisecond stamp sorts
+    // chronologically; the random suffix keeps concurrent runs from colliding.
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const name = `${stamp}-${randomBytes(3).toString('hex')}.txt`;
+    const path = join(target, name);
+    writeFileSync(path, text);
+    pruneSnapshots(target, name);
+    return path;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Keep only the newest MAX_CACHED_SNAPSHOTS files. Names sort chronologically,
+ * and the file just written is never a candidate.
+ */
+function pruneSnapshots(dir, keepName) {
+  try {
+    const files = readdirSync(dir).filter(f => f.endsWith('.txt') && f !== keepName).sort();
+    for (const stale of files.slice(0, -(MAX_CACHED_SNAPSHOTS - 1))) {
+      try { unlinkSync(join(dir, stale)); } catch { /* raced with another run */ }
+    }
+  } catch {
+    // pruning is housekeeping — never let it break a snapshot
+  }
+}
+
+// ── Dialog probe ────────────────────────────────────────────────────
+
+/**
+ * Check whether the page's JS thread answers. A native dialog (alert, confirm,
+ * prompt, beforeunload) blocks it, and every later command hangs until the
+ * dialog is handled.
+ * @param {CDP.Client} client
+ * @param {number} [timeoutMs=500]
+ * @returns {Promise<{responsive: boolean, dialogWarning?: string}>}
+ */
+export async function probePageResponsive(client, timeoutMs = 500) {
+  try {
+    await withTimeout(
+      client.Runtime.evaluate({ expression: '1', returnByValue: true }),
+      timeoutMs
+    );
+    return { responsive: true };
+  } catch {
+    return {
+      responsive: false,
+      dialogWarning: [
+        `⚠ Page JS did not respond in ${timeoutMs}ms — a native dialog `
+          + `(alert/confirm/prompt/beforeunload) is blocking the thread. Nothing else will work until it is cleared.`,
+        `  Accept it:  agent-chrome cdp Page.handleJavaScriptDialog --params '{"accept":true}'`,
+        `  Dismiss it: agent-chrome cdp Page.handleJavaScriptDialog --params '{"accept":false}'`,
+        `  If that says "No dialog is showing", the dialog opened before this session attached.`,
+        `  Navigating cancels it: agent-chrome open <url>   (see docs/dialogs.md)`,
+      ].join('\n'),
+    };
+  }
+}
+
+// ── Frame tree ──────────────────────────────────────────────────────
+
+function originOf(url) {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return null;
+  }
+}
+
+function shortenUrl(url, max = 80) {
+  if (!url) return '(no url)';
+  return url.length > max ? url.slice(0, max - 1) + '…' : url;
+}
+
+/** Flatten the CDP frame tree depth-first into {frame, depth} entries. */
+function flattenFrames(node, depth, out) {
+  if (!node || !node.frame) return;
+  out.push({ frame: node.frame, depth });
+  for (const child of node.childFrames || []) {
+    flattenFrames(child, depth + 1, out);
+  }
+}
+
+/**
+ * Find iframes in the main document that Page.getFrameTree does not report.
+ * Chrome runs cross-origin iframes out of process, and those never show up in
+ * the page target's frame tree — they are exactly the frames the snapshot
+ * cannot reach, so they matter most.
+ * @returns {Promise<Array<{url: string, name: string}>>}
+ */
+async function findOutOfProcessFrames(client, knownUrls) {
+  try {
+    const { result } = await withTimeout(client.Runtime.evaluate({
+      expression: `JSON.stringify([...document.querySelectorAll('iframe,frame')]
+        .map(f => ({ url: f.src || '', name: f.name || '' })))`,
+      returnByValue: true,
+    }), 2000);
+    const found = JSON.parse(result?.value || '[]');
+    return found.filter(f => f.url && !f.url.startsWith('about:') && !knownUrls.has(f.url));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Summarize the page's frame tree so an agent knows what the snapshot could
+ * not reach. Returns null for a single-frame page, or when the frame tree
+ * can't be read.
+ * @param {CDP.Client} client
+ * @param {number} [maxFrames=20]
+ * @returns {Promise<string|null>}
+ */
+export async function getFrameSummary(client, maxFrames = MAX_FRAMES_LISTED) {
+  let frameTree;
+  try {
+    ({ frameTree } = await withTimeout(client.Page.getFrameTree(), 2000));
+  } catch {
+    return null;
+  }
+
+  const inTree = [];
+  flattenFrames(frameTree, 0, inTree);
+  if (inTree.length === 0) return null;
+
+  const mainOrigin = originOf(inTree[0].frame.url);
+  const knownUrls = new Set(inTree.map(f => f.frame.url));
+  const oopifs = await findOutOfProcessFrames(client, knownUrls);
+
+  // One flat list: tree frames keep their nesting depth, out-of-process ones
+  // hang off the main frame.
+  const frames = [
+    ...inTree.map(({ frame, depth }) => ({ url: frame.url, name: frame.name, depth, inTree: true })),
+    ...oopifs.map(f => ({ url: f.url, name: f.name, depth: 1, inTree: false })),
+  ];
+  if (frames.length <= 1) return null; // no iframes — nothing worth printing
+
+  const shown = frames.slice(0, maxFrames);
+  let unreachable = 0;
+
+  const lines = [`${frames.length} frames:`];
+  for (const f of shown) {
+    const isMain = f.inTree && f.depth === 0;
+    const origin = originOf(f.url);
+    const isCross = !isMain && (!f.inTree || (origin !== null && mainOrigin !== null && origin !== mainOrigin));
+    if (isCross) unreachable++;
+    const label = isMain ? 'main' : (f.name ? `"${f.name}"` : 'iframe');
+    lines.push(`${'  '.repeat(f.depth + 1)}${label}  ${shortenUrl(f.url)}${isCross ? '  [cross-origin]' : ''}`);
+  }
+
+  const hidden = frames.length - shown.length;
+  if (hidden > 0) lines.push(`  … ${hidden} more frame${hidden === 1 ? '' : 's'} not listed`);
+  if (unreachable > 0) {
+    lines.push(`  Cross-origin frames have no refs — click them with \`click <x> <y>\` (see docs/iframes.md).`);
+  }
+
+  return lines.join('\n');
+}
+
+// ── Snapshot ────────────────────────────────────────────────────────
+
 /**
  * Get an enhanced snapshot of the page. Same-origin iframes are expanded one
  * level deep — their AX subtree is inlined under the Iframe node. Cross-origin
  * iframes are left empty; coordinate clicks (`click <x> <y>`) still work.
+ *
+ * Output over `maxChars` is written to the snapshot cache and truncated at a
+ * line boundary, with the cache path in the footer.
  * @param {CDP.Client} client - CDP client connected to a tab
- * @param {object} opts - {interactive?: boolean, compact?: boolean, maxDepth?: number, selector?: string}
- * @returns {Promise<{tree: string, refs: Record<string, {backendDOMNodeId: number, role: string, name: string}>}>}
+ * @param {object} opts - {interactive?, compact?, maxDepth?, maxChars?, snapshotDir?}
+ * @returns {Promise<{tree: string, refs: Record<string, {backendDOMNodeId: number, role: string, name: string}>, truncated: boolean, fullPath?: string, originalLength?: number}>}
  */
 export async function getSnapshot(client, opts = {}) {
   const { Accessibility } = client;
+  const maxChars = opts.maxChars === undefined ? DEFAULT_MAX_CHARS : opts.maxChars;
 
   const { nodes } = await Accessibility.getFullAXTree();
   const root = buildTree(nodes);
 
   if (!root) {
-    return { tree: '(empty page)', refs: {} };
+    return { tree: '(empty page)', refs: {}, truncated: false };
   }
 
   // Expand same-origin iframes one level deep. Subtrees are attached as
@@ -353,6 +587,14 @@ export async function getSnapshot(client, opts = {}) {
   const counter = { n: 0 };
   const lines = renderNode(root, refs, opts, 0, counter);
 
-  const tree = lines.join('\n') || '(empty page)';
-  return { tree, refs };
+  const full = lines.join('\n') || '(empty page)';
+
+  if (!maxChars || !Number.isFinite(maxChars) || full.length <= maxChars) {
+    return { tree: full, refs, truncated: false };
+  }
+
+  // Too big — stash the whole thing so the agent can read it if it needs to.
+  const fullPath = saveFullSnapshot(full, opts.snapshotDir);
+  const { tree, truncated, originalLength } = truncateTree(full, maxChars, fullPath);
+  return { tree, refs, truncated, fullPath: fullPath || undefined, originalLength };
 }

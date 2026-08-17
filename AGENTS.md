@@ -1,96 +1,132 @@
 # agent-chrome
 
-Control the user's running Chrome browser via CDP. Connects to real tabs, logged-in sessions, and cookies. Chrome must be running with `--remote-debugging-port=9222`.
+Drive the user's real Chrome (live sessions, cookies, logged-in tabs) over CDP.
+Chrome must run with `--remote-debugging-port=9222`.
 
-## Commands
+**Write a script, not a command sequence.** One `batch` or `run` beats ten
+single-shot calls: one CDP connection, one round trip, refs live across steps.
+Single-shot commands are for one-off checks.
 
-```bash
-agent-chrome tabs                              # List all open tabs (t1, t2, ...)
-agent-chrome --tab t1 snapshot -c              # Compact accessibility snapshot
-agent-chrome --tab t1 snapshot -ic             # Interactive elements only (smallest)
-agent-chrome --tab t1 click @e5                # Click element by ref
-agent-chrome --tab t1 click 420 312            # Click at viewport coords (iframes/canvas/shadow DOM escape hatch)
-agent-chrome --tab t1 fill @e3 "text"          # Clear field and type text (verifies result, exits non-zero if mismatch)
-agent-chrome --tab t1 fill @e3 "text" --append # Insert text without clearing existing value
-agent-chrome --tab t1 type @e3 "text"          # Append text (don't clear)
-agent-chrome --tab t1 select @e3 "value"       # Select dropdown option
-agent-chrome --tab t1 check @e3                # Check checkbox/radio
-agent-chrome --tab t1 uncheck @e3              # Uncheck checkbox
-agent-chrome --tab t1 hover @e5                # Hover element
-agent-chrome --tab t1 focus @e5                # Focus element
-agent-chrome --tab t1 press Enter              # Press key (Enter, Tab, Escape, ArrowDown, ...)
-agent-chrome --tab t1 scroll down 400          # Scroll page (up/down/left/right, default 400px)
-agent-chrome --tab t1 scrollintoview @e5       # Scroll element into view
-agent-chrome --tab t1 upload @e3 /path/to/file # Upload file to input
-agent-chrome --tab t1 screenshot               # Screenshot (viewport only)
-agent-chrome --tab t1 screenshot --full        # Full-page screenshot
-agent-chrome --tab t1 screenshot --annotate    # Screenshot with numbered labels + (x,y) centers on interactive elements
-agent-chrome --tab t1 screenshot --grid        # Overlay coordinate grid (default 50px spacing) — use with click <x> <y>
-agent-chrome --tab t1 emulate mobile           # Mobile view (iPhone 14 — 390×844)
-agent-chrome --tab t1 emulate "iPad Pro"       # Named device preset
-agent-chrome --tab t1 emulate 360 800          # Custom mobile dimensions
-agent-chrome --tab t1 emulate off              # Reset to desktop
-agent-chrome --tab t1 open "https://x.com"     # Navigate tab to URL
-agent-chrome --tab t1 back                     # Go back
-agent-chrome --tab t1 forward                  # Go forward
-agent-chrome --tab t1 reload                   # Reload page
-agent-chrome --tab t1 eval "document.title"    # Run JavaScript in page
-agent-chrome --tab t1 eval --file /tmp/script.js # Run JavaScript from file
-agent-chrome --tab t1 cdp Page.handleJavaScriptDialog --params '{"accept":true}'  # Raw CDP (escape hatch)
-agent-chrome --tab t1 get url                  # Get current URL
-agent-chrome --tab t1 get title                # Get page title
-agent-chrome --tab t1 wait 2000                # Wait milliseconds
-agent-chrome --tab t1 network start            # Start capturing network requests
-agent-chrome --tab t1 network list --json      # List JSON API calls (for API discovery)
-agent-chrome --tab t1 network get r3           # Full request/response details + body
-agent-chrome --tab t1 network stop             # Stop network collector
-agent-chrome --tab t1 console start            # Start capturing console messages
-agent-chrome --tab t1 console list --level error  # List errors
-agent-chrome --tab t1 console stop             # Stop console collector
-agent-chrome tab new "https://example.com"     # Open new tab
-agent-chrome tab close t3                      # Close a tab
-agent-chrome window new "https://example.com"  # Open new window
-agent-chrome window close t3                   # Close window containing tab
-```
-
-## Typical Workflow
+## batch — a list of CLI commands
 
 ```bash
-agent-chrome tabs                              # 1. See what's open
-agent-chrome tab new "https://example.com"     # 2. Open target page
-agent-chrome --tab t2 snapshot -c              # 3. Read the page (get refs)
-agent-chrome --tab t2 fill @e3 "My Value"      # 4. Interact using refs
-agent-chrome --tab t2 click @e8                # 5. Click buttons
-agent-chrome --tab t2 screenshot               # 6. Verify visually if needed
-agent-chrome tab close t2                      # 7. Clean up
+agent-chrome --tab t2 batch <<'EOF'
+snapshot
+fill @e3 "value"
+click @e8
+snapshot
+EOF
 ```
 
-## Key Concepts
+One command per line, same syntax as the CLI minus the `agent-chrome --tab tN`
+prefix. Blank lines and `#` comments are skipped. Every line is parsed up front,
+so a typo fails before the first click lands. Steps print as they run and stop at
+the first failure (stderr gets `step 3: click @e8: <reason>`, exit code 1). Refs
+from a `snapshot` step resolve in every later step. `batch --file steps.txt`
+reads from a file instead of stdin.
 
-- **Refs**: `snapshot` assigns `@eN` refs to elements. Use these refs with `click`, `fill`, etc. Refs persist between commands but go stale after page changes — re-run `snapshot` to refresh.
-- **Tab targeting**: `--tab t1` targets a specific tab. Omit to use the last-used tab.
-- **Stateless**: Each invocation connects via CDP, runs one command, and exits. No daemon.
-
-## Parallel Agents
-
-Use `--agent-id` (or `AGENT_CHROME_ID` env) to isolate ref caches when multiple agents run concurrently. Assign each agent its own tab(s).
+## run — JavaScript with browser helpers
 
 ```bash
-agent-chrome --agent-id agent1 --tab t1 snapshot -c
-agent-chrome --agent-id agent2 --tab t3 snapshot -c
+agent-chrome --tab t2 run <<'JS'
+await open("https://example.com");
+const tree = await snapshot();
+await fill("@e3", "hello");
+await click("@e8");
+return await getUrl();
+JS
 ```
 
-## Skills
+The body is an async function body running in Node, not in the page. Every CLI
+command is a helper; each returns a value and throws on failure, so you can
+branch, loop, and retry. `return` prints the result (objects as JSON); a thrown
+error goes to stderr with exit code 1. Also takes `run --file flow.js` or an
+inline script — `agent-chrome run "await getTitle()"` prints a bare expression.
 
-When a default command fails for a known sticky UI pattern (dialogs, iframes,
-shadow DOM, custom dropdowns, uploads, scrolling, canvas), check [docs/](./docs/)
-first.
+```
+open(url)  back()  forward()  reload()  getUrl()  getTitle()  wait(ms)
+snapshot({interactive, compact, maxDepth, maxChars})  → tree string
+screenshot(path?, {full, annotate, grid})  → saved path
+click(ref) | click(x, y)  fill(ref, text, {append})  type(ref, text)
+select(ref, value)  check(ref)  uncheck(ref)  focus(ref)  hover(ref)
+press(key)  scroll(dir, px)  scrollIntoView(ref)  upload(ref, file|files)
+eval(js)  cdp(method, params)  log(...)
+```
+
+`eval(js)` runs in the page and returns its value (aliased `evalPage` for strict
+scripts); everything else runs in Node. `snapshot()` defaults to
+interactive+compact — pass `{interactive: false}` for the full tree. Poll with
+`eval` + `wait` when a page settles slowly:
+
+```js
+for (let i = 0; i < 10 && !(await eval("!!document.querySelector('.results')")); i++) await wait(500);
+```
+
+## Single-shot commands
+
+```bash
+agent-chrome tabs                          # list tabs → t1, t2, ...
+agent-chrome tab|window new|close [url|tN] # open/close a tab or window
+agent-chrome --tab t1 snapshot [--full] [-d N] [--max-chars N] [--no-truncate]
+agent-chrome --tab t1 click @e5            # click by ref
+agent-chrome --tab t1 click 420 312        # click viewport coords (iframe/canvas/shadow DOM)
+agent-chrome --tab t1 fill @e3 "text" [--append]   # verifies value, exits 1 on mismatch
+agent-chrome --tab t1 select|check|uncheck|focus|hover|scrollintoview @e3 [value]
+agent-chrome --tab t1 upload @e3 /path/to/file
+agent-chrome --tab t1 press Enter          # Enter, Tab, Escape, ArrowDown, ...
+agent-chrome --tab t1 scroll down [400]    # up|down|left|right
+agent-chrome --tab t1 screenshot [path] [--full] [--annotate] [--grid [N]]
+agent-chrome --tab t1 emulate mobile|"iPad Pro"|360 800|off
+agent-chrome --tab t1 open <url> | back | forward | reload
+agent-chrome --tab t1 get url|title        # also: wait 2000
+agent-chrome --tab t1 eval "document.title"
+agent-chrome --tab t1 eval --file /tmp/script.js   # long/quoted JS without shell escaping
+agent-chrome --tab t1 cdp Page.handleJavaScriptDialog --params '{"accept":true}'
+agent-chrome --tab t1 network start|list [--json]|get r3|clear|stop
+agent-chrome --tab t1 console start|list [--level error]|get m3|clear|stop
+```
+
+## Snapshots and refs
+
+`snapshot` defaults to interactive + compact (`-ic`) — the smallest view that
+still assigns refs. `--full` adds the non-interactive nodes (still compacted; use
+`--no-compact` to keep empty wrappers too) and `-d N` limits depth.
+
+Output stops at 15,000 chars; the footer says how many lines were cut and where
+the whole tree was written (`~/.agent-chrome/cache/snapshots/`). Refs past the
+cut still resolve. Change the budget with `--max-chars N` or `--no-truncate`.
+
+Refs (`@e5`) are cached to disk between invocations and go stale when the page
+changes — re-snapshot after a navigation or a rerendering click. Same-origin
+iframes are inlined one level deep, so refs inside them work like any other ref;
+a footer lists frames the snapshot could not reach. Exit 1 with "Page JS did not
+respond" means a native dialog is blocking the page → [docs/dialogs.md](./docs/dialogs.md).
+
+## Output contract
+
+Success prints one line: `ok click @e8 role=button name="Save"`, `ok fill @e3 "text"`,
+`ok open <url>`. Value commands (`get`, `eval`, `screenshot`) print the bare value.
+Batch failures print `step N: <line>: <reason>` to stderr and exit 1. Process
+timeouts exit 124. Only `snapshot`, `screenshot`, `get`, `eval`, `cdp`, and the
+`network`/`console` readers print more than a line.
+
+## Parallel agents
+
+Give each agent its own `--agent-id` (or `AGENT_CHROME_ID`) and its own tab:
+`agent-chrome --agent-id a1 --tab t1 snapshot`. Without it, agents overwrite each
+other's ref caches and refs resolve to the wrong elements. Two agents on one tab
+conflict at the browser level even with separate ids.
+
+## Sticky UIs
+
+When a command fails on a known pattern — dialogs, iframes, shadow DOM, custom
+dropdowns, uploads, scroll containers, canvas — read the matching note in
+[docs/](./docs/), not before.
 
 ## Notes
 
-- Requires Chrome running with `--remote-debugging-port=9222`
-- Default port 9222, override with `--port` or `AGENT_CHROME_PORT` env
-- Screenshots save to `~/.agent-chrome/screenshots/` by default
-- Output is plain text to stdout, errors to stderr
-- Default 30-second timeout; override with `--timeout <seconds>` or `AGENT_CHROME_TIMEOUT` env
-- No credentials needed — no `.env` file required
+- Port 9222 by default; override with `--port` or `AGENT_CHROME_PORT`
+- Timeout: 30s single-shot, **300s for `batch`/`run`**; override with `--timeout` or `AGENT_CHROME_TIMEOUT`
+- Screenshots save to `~/.agent-chrome/screenshots/`
+- `--tab` is optional; omit it to reuse the last-used tab
+- No credentials, no `.env`, no warm daemon

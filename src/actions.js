@@ -378,8 +378,12 @@ export async function scroll(client, direction, amount = 400) {
  */
 export async function navigate(client, url) {
   const { Page } = client;
-  // Add protocol if missing
-  if (!url.startsWith('http://') && !url.startsWith('https://') && !url.startsWith('about:')) {
+  // Add protocol if missing. Anything with a real scheme (file://, chrome://,
+  // data:, about:) is left alone; "localhost:3000" is not a scheme, so it still
+  // gets https://.
+  const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(url)
+    || /^(about|data|blob|chrome|devtools|view-source|mailto|tel):/i.test(url);
+  if (!hasScheme) {
     url = 'https://' + url;
   }
   const result = await Page.navigate({ url });
@@ -448,7 +452,12 @@ export async function evaluate(client, expression) {
     awaitPromise: true,
   });
   if (exceptionDetails) {
-    throw new Error(`JS error: ${exceptionDetails.text || exceptionDetails.exception?.description || 'unknown'}`);
+    // `text` is usually just "Uncaught" — the description carries the real message.
+    const detail = exceptionDetails.exception?.description
+      || exceptionDetails.exception?.value
+      || exceptionDetails.text
+      || 'unknown';
+    throw new Error(`JS error: ${detail}`);
   }
   return result.value;
 }
