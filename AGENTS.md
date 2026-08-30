@@ -121,7 +121,10 @@ conflict at the browser level even with separate ids.
 
 When a command fails on a known pattern — dialogs, iframes, shadow DOM, custom
 dropdowns, uploads, scroll containers, canvas — read the matching note in
-[docs/](./docs/), not before.
+[docs/](./docs/), not before. Fluent UI comboboxes (M365 admin, Office,
+Teams) render their open menu as a `Callout` with hundreds of nodes reparented
+under `<body>` — never `eval`-walk the whole tree or `snapshot` while one is
+open; use the keyboard recipe in [docs/dropdowns.md](./docs/dropdowns.md#fluent-ui-m365-admin-office-teams).
 
 ## Notes
 

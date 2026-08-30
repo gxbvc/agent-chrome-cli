@@ -10,6 +10,7 @@ import {
   tokenize,
   parseSnapshotArgs,
   parseScreenshotArgs,
+  parseOpenArg,
   isBatchCommand,
 } from '../src/batch.js';
 
@@ -177,6 +178,17 @@ assertEqual(parseScreenshotArgs(['--grid=25']).gridSize, 25, '--grid=25');
 assertEqual(parseScreenshotArgs(['--grid', '25']).path, undefined, 'grid size is not read as a path');
 assertEqual(parseScreenshotArgs(['/tmp/a.png', '--grid', '25']).path, '/tmp/a.png',
   'path survives a grid size');
+
+// ── Test 8: open flags ───────────────────────────────────────────────
+
+console.log('\nTest 8: parseOpenArg()');
+
+assertEqual(parseOpenArg(['https://example.com']), { url: 'https://example.com' }, 'plain URL passes through');
+assertEqual(parseOpenArg(['--help']), { help: true }, '--help is not treated as a URL');
+assertEqual(parseOpenArg(['-h']), { help: true }, '-h is not treated as a URL');
+assertThrows(() => parseOpenArg(['--new-tab', 'https://example.com']),
+  '--new-tab throws instead of navigating');
+assertThrows(() => parseOpenArg([]), 'missing url throws');
 
 // ── Summary ──────────────────────────────────────────────────────────
 

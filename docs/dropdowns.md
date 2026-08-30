@@ -52,3 +52,13 @@ agent-chrome click @e47   # click the option ref
 Some comboboxes (Headless UI, Radix) only commit the selection on `Enter` or
 `Tab` — clicking an option highlights it but doesn't commit. If the form
 reverts after `click @eN`, press `Enter` afterwards.
+
+## Fluent UI (M365 admin, Office, Teams)
+
+Fluent comboboxes render their open menu as a `Callout` — hundreds of
+`span`/`button`/`div` nodes reparented under `<body>`, often virtualized so
+the DOM keeps changing while it's open. Never `eval` a
+`querySelectorAll('span,button,div')` walk over one, and never `snapshot`
+while the Callout is open — both hang or return walls of noise. Use the
+keyboard-first recipe above (`click` the trigger, `fill`/`type` to filter,
+`ArrowDown`, `Enter`) and skip the snapshot entirely.

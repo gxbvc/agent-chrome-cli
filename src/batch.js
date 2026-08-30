@@ -204,6 +204,21 @@ function requireArg(arg, usage) {
   if (arg === undefined || arg === '') throw new Error(`usage: ${usage}`);
 }
 
+/**
+ * Parse the `open` command's argument. `--help`/`-h` and `--new-tab` look
+ * like URLs to requireArg but aren't — catch them before navigate() turns
+ * them into https://--help/ and clobbers the active tab.
+ */
+export function parseOpenArg(args) {
+  const usage = 'open <url>';
+  if (args[0] === '--help' || args[0] === '-h') return { help: true };
+  if (args[0] === '--new-tab') {
+    throw new Error("open does not support --new-tab; use 'agent-chrome tab new <url>'");
+  }
+  requireArg(args[0], usage);
+  return { url: args[0] };
+}
+
 function formatValue(value) {
   if (value === undefined) return undefined;
   return typeof value === 'object' && value !== null
@@ -375,8 +390,9 @@ const handlers = {
   },
 
   async open(env, args) {
-    requireArg(args[0], 'open <url>');
-    const r = await actions.navigate(env.client, args[0]);
+    const parsed = parseOpenArg(args);
+    if (parsed.help) return 'usage: open <url>';
+    const r = await actions.navigate(env.client, parsed.url);
     return `ok open ${r.navigated}`;
   },
 
