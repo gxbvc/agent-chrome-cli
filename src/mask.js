@@ -118,3 +118,18 @@ export async function maskTreeValues(client, root) {
     }
   }
 }
+
+/**
+ * Cookie values in the result of the raw CDP calls that return cookies (Misc brief, Security,
+ * Nov 29). Each value becomes "[masked, N chars]"; name, domain, path, expires and flags stay.
+ * Other methods come back unchanged.
+ */
+const COOKIE_METHODS = new Set(['Network.getCookies', 'Network.getAllCookies', 'Storage.getCookies']);
+
+export function maskCdpResult(method, result) {
+  if (!COOKIE_METHODS.has(method) || !result || !Array.isArray(result.cookies)) return result;
+  return {
+    ...result,
+    cookies: result.cookies.map((c) => (c && typeof c.value === 'string' ? { ...c, value: maskValue(c.value) || '[masked, 0 chars]' } : c)),
+  };
+}

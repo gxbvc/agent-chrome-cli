@@ -9,7 +9,7 @@
  * The password field and the "API key" field print "[masked, N chars]"; "Name" prints its value.
  */
 
-import { maskValue, isSensitiveDescription, maskTreeValues, maskFieldResult } from '../src/mask.js';
+import { maskValue, isSensitiveDescription, maskTreeValues, maskFieldResult, maskCdpResult } from '../src/mask.js';
 
 let failed = 0;
 function assert(cond, msg) {
@@ -77,6 +77,23 @@ const r1 = await maskFieldResult(fakeClient, 2, { before: 'old', after: 'newvalu
 assert(r1.after === '[masked, 8 chars]' && r1.expected === '[masked, 8 chars]' && r1.text === '[masked, 8 chars]' && r1.before === '[masked, 3 chars]', 'fill result masked');
 const r2 = await maskFieldResult(fakeClient, 3, { before: 'a', after: 'Bob' });
 assert(r2.after === 'Bob', 'normal field result unchanged');
+
+console.log('\nTest 5: maskCdpResult (raw cdp cookie calls)');
+const cookieResult = { cookies: [
+  { name: 'fx_session', value: 'sessvalue1234567890', domain: '127.0.0.1', path: '/', expires: 1796105746, httpOnly: true, secure: false },
+  { name: 'fx_theme', value: 'dark', domain: '127.0.0.1', path: '/a', expires: -1, httpOnly: false, secure: true },
+  { name: 'fx_empty', value: '', domain: '127.0.0.1', path: '/' },
+] };
+const masked = maskCdpResult('Network.getCookies', cookieResult);
+assert(masked.cookies[0].value === '[masked, 19 chars]' && masked.cookies[1].value === '[masked, 4 chars]', 'values masked with length');
+assert(masked.cookies[2].value === '[masked, 0 chars]', 'empty value shown as 0 chars');
+assert(masked.cookies[0].name === 'fx_session' && masked.cookies[0].domain === '127.0.0.1' && masked.cookies[0].path === '/' &&
+  masked.cookies[0].expires === 1796105746 && masked.cookies[0].httpOnly === true && masked.cookies[1].secure === true, 'name, domain, path, expires and flags stay');
+assert(maskCdpResult('Storage.getCookies', cookieResult).cookies[0].value === '[masked, 19 chars]', 'Storage.getCookies masked');
+assert(maskCdpResult('Network.getAllCookies', cookieResult).cookies[1].value === '[masked, 4 chars]', 'Network.getAllCookies masked');
+assert(cookieResult.cookies[0].value === 'sessvalue1234567890', 'input object is not changed');
+const other = { frameId: 'x' };
+assert(maskCdpResult('Page.navigate', other) === other && maskCdpResult('Network.getCookies', undefined) === undefined, 'other methods unchanged');
 
 if (failed) { console.error(`\n${failed} failed`); process.exit(1); }
 console.log('\nall passed');

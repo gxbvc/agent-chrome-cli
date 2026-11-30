@@ -10,6 +10,7 @@
  */
 
 import { getSnapshot, probePageResponsive } from './snapshot.js';
+import { maskCdpResult } from './mask.js';
 import { screenshot as capture } from './screenshot.js';
 import { saveRefs } from './refs.js';
 import * as actions from './actions.js';
@@ -110,7 +111,7 @@ export function buildHelpers(client, ctx) {
     },
 
     /** Raw CDP escape hatch: cdp('Page.handleJavaScriptDialog', {accept: true}) */
-    cdp: (method, params = {}, sessionId) => client.send(method, params, sessionId),
+    cdp: async (method, params = {}, sessionId) => maskCdpResult(method, await client.send(method, params, sessionId)),
 
     /** Print a line to stdout */
     log: (...parts) => { console.log(...parts); },

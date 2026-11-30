@@ -23,6 +23,7 @@ import * as network from '../src/network.js';
 import * as consoleMon from '../src/console-log.js';
 import { runBatch, runStep } from '../src/batch.js';
 import { runScript } from '../src/run.js';
+import { maskCdpResult } from '../src/mask.js';
 import { readFile } from 'node:fs/promises';
 
 // ── Parse arguments ──────────────────────────────────────────────────
@@ -457,7 +458,7 @@ async function cmdCdp(client) {
 
   let result;
   try {
-    result = await client.send(method, params, sessionId);
+    result = maskCdpResult(method, await client.send(method, params, sessionId));
   } catch (err) {
     error(`CDP ${method} failed: ${err.message || err}`);
   }
