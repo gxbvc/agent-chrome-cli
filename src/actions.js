@@ -4,6 +4,7 @@
  */
 
 import { loadRefs } from './refs.js';
+import { maskFieldResult } from './mask.js';
 
 /**
  * Parse a ref argument like "@e5" or "e5" and return the ref data.
@@ -205,12 +206,12 @@ export async function fill(client, port, targetId, refArg, text, agentId, option
     await forceSetElementValue(client, ref.backendDOMNodeId, text || '');
     const after2 = await readElementValue(client, ref.backendDOMNodeId);
     if (after2 === expected) {
-      return { filled: true, ref: refArg, text, before, after: after2, verified: true, method: 'setter-fallback', append };
+      return maskFieldResult(client, ref.backendDOMNodeId, { filled: true, ref: refArg, text, before, after: after2, verified: true, method: 'setter-fallback', append });
     }
-    return { filled: false, ref: refArg, text, before, after: after2, verified: false, expected, method: 'setter-fallback', append, reason: 'value-mismatch-after-fallback' };
+    return maskFieldResult(client, ref.backendDOMNodeId, { filled: false, ref: refArg, text, before, after: after2, verified: false, expected, method: 'setter-fallback', append, reason: 'value-mismatch-after-fallback' });
   }
 
-  return { filled: verified, ref: refArg, text, before, after, verified, expected, method, append };
+  return maskFieldResult(client, ref.backendDOMNodeId, { filled: verified, ref: refArg, text, before, after, verified, expected, method, append });
 }
 
 /**
@@ -225,7 +226,7 @@ export async function type(client, port, targetId, refArg, text, agentId) {
   await Input.insertText({ text });
   const after = await readElementValue(client, ref.backendDOMNodeId);
 
-  return { typed: true, ref: refArg, text, before, after };
+  return maskFieldResult(client, ref.backendDOMNodeId, { typed: true, ref: refArg, text, before, after });
 }
 
 /**

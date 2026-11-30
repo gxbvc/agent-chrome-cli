@@ -132,4 +132,5 @@ open; use the keyboard recipe in [docs/dropdowns.md](./docs/dropdowns.md#fluent-
 - Timeout: 30s single-shot, **300s for `batch`/`run`**; override with `--timeout` or `AGENT_CHROME_TIMEOUT`
 - Screenshots save to `~/.agent-chrome/screenshots/`
 - `--tab` is optional; omit it to reuse the last-used tab
+- Secret fields are masked (Security, Nov 29; `src/mask.js`). `snapshot` and the result of `fill` and `type` (CLI, `batch`, `run`) show the value of every `input[type=password]`, and of every input or textarea whose name, id, label, placeholder or aria-label contains key, token, secret, password or api (any case), as `[masked, N chars]`; an empty value stays empty. The check reads the DOM element behind each node, not the printed text. To check that a fill landed, compare N with the length you typed (`fill` already verifies and throws on a mismatch). Not masked: `eval` and `cdp` output, and page text that shows a key (the guard's format scrub covers that). Live check: open `test/mask-fixture.html` and run `snapshot`; offline test: `node test/test-mask.js`.
 - No credentials, no `.env`, no warm daemon

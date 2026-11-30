@@ -15,6 +15,7 @@ import { mkdirSync, writeFileSync, readdirSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { randomBytes } from 'node:crypto';
+import { maskTreeValues } from './mask.js';
 
 /** Default character budget for a printed snapshot (~3.7k tokens) */
 export const DEFAULT_MAX_CHARS = 15000;
@@ -582,6 +583,10 @@ export async function getSnapshot(client, opts = {}) {
     const subtree = await fetchIframeSubtree(client, iframeNode.backendDOMNodeId);
     if (subtree) iframeNode.children.push(subtree);
   }
+
+  // Secret fields (password type, or named key/token/secret/password/api) print as
+  // "[masked, N chars]" (src/mask.js).
+  await maskTreeValues(client, root);
 
   const refs = {};
   const counter = { n: 0 };
