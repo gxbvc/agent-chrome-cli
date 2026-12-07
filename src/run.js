@@ -14,17 +14,24 @@ import { maskCdpResult } from './mask.js';
 import { screenshot as capture } from './screenshot.js';
 import { saveRefs } from './refs.js';
 import * as actions from './actions.js';
+import { openUrl, closeOpened } from './batch.js';
 
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 
 /**
  * Build the helper functions exposed to a script.
- * @param {CDP.Client} client
+ * `open(url)` makes a new tab and switches every later helper to it, so
+ * `client` and `targetId` are live variables, not constants.
+ * @param {CDP.Client} client0
  * @param {{port: number, targetId: string, shortId: string, agentId?: string}} ctx
+ * @param {CDP.Client[]} [opened] - filled with the connections `open` makes; the caller closes them
  * @returns {Record<string, Function>}
  */
-export function buildHelpers(client, ctx) {
-  const { port, targetId, agentId } = ctx;
+export function buildHelpers(client0, ctx, opened = []) {
+  const { port, agentId } = ctx;
+  let client = client0;
+  let targetId = ctx.targetId;
+  let shortId = ctx.shortId;
 
   /** Page JS evaluation (named separately so it can be aliased) */
   const evalPage = (js) => actions.evaluate(client, js);
@@ -81,7 +88,19 @@ export function buildHelpers(client, ctx) {
     scroll: (direction = 'down', amount = 400) => actions.scroll(client, direction, amount),
     scrollIntoView: (ref) => actions.scrollIntoView(client, port, targetId, String(ref), agentId),
 
-    open: (url) => actions.navigate(client, url),
+    /**
+     * open(url) opens a NEW tab and makes it current (returns {navigated, newTab, tab}).
+     * open(url, {here: true}) navigates the current tab instead.
+     */
+    async open(url, opts = {}) {
+      if (typeof url !== 'string' || !url) throw new Error('usage: open(url, {here?: boolean})');
+      const env = { client, port, targetId, shortId, agentId, opened };
+      try {
+        return await openUrl(env, { url, here: !!opts.here, newTab: !!opts.newTab });
+      } finally {
+        ({ client, targetId, shortId } = env);
+      }
+    },
     back: () => actions.goBack(client),
     forward: () => actions.goForward(client),
     reload: () => actions.reload(client),
@@ -131,7 +150,8 @@ export function buildHelpers(client, ctx) {
  * @returns {Promise<any>} the script's return value
  */
 export async function runScript(client, ctx, source) {
-  const helpers = buildHelpers(client, ctx);
+  const opened = [];
+  const helpers = buildHelpers(client, ctx, opened);
   let names = Object.keys(helpers);
 
   const compile = (body) => {
@@ -161,7 +181,12 @@ export async function runScript(client, ctx, source) {
     }
   }
 
-  const result = await fn(...names.map(n => helpers[n]));
+  let result;
+  try {
+    result = await fn(...names.map(n => helpers[n]));
+  } finally {
+    await closeOpened({ opened });
+  }
 
   if (result !== undefined) {
     console.log(typeof result === 'object' && result !== null

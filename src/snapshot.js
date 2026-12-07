@@ -446,7 +446,7 @@ export async function probePageResponsive(client, timeoutMs = 500) {
         `  Accept it:  agent-chrome cdp Page.handleJavaScriptDialog --params '{"accept":true}'`,
         `  Dismiss it: agent-chrome cdp Page.handleJavaScriptDialog --params '{"accept":false}'`,
         `  If that says "No dialog is showing", the dialog opened before this session attached.`,
-        `  Navigating cancels it: agent-chrome open <url>   (see docs/dialogs.md)`,
+        `  Navigating cancels it: agent-chrome open <url> --here   (see docs/dialogs.md)`,
       ].join('\n'),
     };
   }

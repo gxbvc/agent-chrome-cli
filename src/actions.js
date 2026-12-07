@@ -400,10 +400,17 @@ export async function navigate(client, url) {
  * Wait for page to be reasonably loaded (with timeout).
  */
 async function waitForLoad(Page, timeoutMs = 3000) {
-  await Promise.race([
-    Page.loadEventFired(),
-    new Promise(r => setTimeout(r, timeoutMs)),
-  ]);
+  // Clear the timer once the load event wins, or it keeps the process alive
+  // for the full timeout (every `open` took 10s to exit).
+  let timer;
+  try {
+    await Promise.race([
+      Page.loadEventFired(),
+      new Promise(r => { timer = setTimeout(r, timeoutMs); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**

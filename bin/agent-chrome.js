@@ -11,6 +11,7 @@
  *   agent-chrome [--tab t1] click @e5         Click element
  *   agent-chrome [--tab t1] fill @e3 "text"   Clear and fill
  *   agent-chrome [--tab t1] screenshot        Take screenshot
+ *   agent-chrome open <url> [--here]          New tab (current tab); --here navigates the current tab
  *   agent-chrome --help                       Show help
  */
 
@@ -21,7 +22,7 @@ import { saveRefs, saveTabMap, loadTabMap } from '../src/refs.js';
 import * as actions from '../src/actions.js';
 import * as network from '../src/network.js';
 import * as consoleMon from '../src/console-log.js';
-import { runBatch, runStep } from '../src/batch.js';
+import { runBatch, runStep, parseOpenArg, opensNewTab, closeOpened, OPEN_USAGE } from '../src/batch.js';
 import { runScript } from '../src/run.js';
 import { maskCdpResult } from '../src/mask.js';
 import { readFile } from 'node:fs/promises';
@@ -159,7 +160,15 @@ Device Emulation:
   emulate off                   Reset to normal desktop view
 
 Navigation:
-  open <url>                    Navigate to URL
+  open <url>                    Open URL in a NEW tab and make it the current tab
+                                (prints the tab id; the tab stays open until
+                                'tab close'). open now makes a new tab;
+                                --here for the old way.
+  open <url> --here             Navigate the current tab instead (the old way)
+  --tab tN open <url>           Navigate tab tN (explicit tab, unchanged)
+  open --new-tab <url>          Same as plain 'open <url>'
+                                In batch and run the same rules apply: later
+                                steps use the new tab. run: open(url, {here:true})
   back                          Go back
   forward                       Go forward
   reload                        Reload page
@@ -226,6 +235,23 @@ async function main() {
     if (command === 'console') {
       const { targetId } = await resolveTab(port, tabArg, agentId);
       return await cmdConsole(targetId);
+    }
+
+    // `open` makes a new tab by default, so it must not resolve (or touch)
+    // the current tab, which may be in use by another session.
+    if (command === 'open') {
+      const parsed = parseOpenArg(restArgs);
+      if (parsed.help) return console.log(OPEN_USAGE);
+      if (opensNewTab(parsed, !!tabArg)) {
+        const env = { client: null, port, agentId, opened: [] };
+        try {
+          const lines = await runStep(env, 'open', restArgs);
+          for (const line of lines) console.log(line);
+        } finally {
+          await closeOpened(env);
+        }
+        return;
+      }
     }
 
     // All other commands need a tab
@@ -373,8 +399,14 @@ async function cmdSnapshot(client, targetId, shortId) {
  * Run one command through the shared batch step runner and print its output.
  */
 async function cmdStep(client, ctx, cmd) {
-  const lines = await runStep({ client, ...ctx }, cmd, restArgs);
-  for (const line of lines) console.log(line);
+  // An explicit --tab on a single `open` means "navigate that tab".
+  const env = { client, ...ctx, explicitTab: cmd === 'open' && !!tabArg };
+  try {
+    const lines = await runStep(env, cmd, restArgs);
+    for (const line of lines) console.log(line);
+  } finally {
+    await closeOpened(env);
+  }
 }
 
 async function cmdBatch(client, ctx) {

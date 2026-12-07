@@ -20,7 +20,7 @@ until the process timeout:
 - `snapshot` exits 1 with the probe warning above.
 - `eval "document.title"` returns the right value but nothing else works.
 - `click @eN` reports success but the page doesn't change.
-- Navigation via `open <url>` hangs (beforeunload).
+- Navigation via `open <url> --here` hangs (beforeunload).
 
 ## Handling
 
@@ -53,8 +53,10 @@ the page stays frozen.
 Navigation cancels the dialog and unblocks the renderer:
 
 ```bash
-agent-chrome open "https://example.com"   # or: reload
+agent-chrome open "https://example.com" --here   # or: reload
 ```
+
+(`open` without `--here` makes a new tab and leaves the blocked page frozen.)
 
 Then re-run `snapshot`. If the page must not be reloaded, a human can click the
 dialog in the browser window.
@@ -72,5 +74,5 @@ For `beforeunload`, drop the handler before you navigate:
 
 ```bash
 agent-chrome eval "window.onbeforeunload = null"
-agent-chrome open "https://example.com"
+agent-chrome open "https://example.com" --here
 ```

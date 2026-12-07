@@ -12,6 +12,8 @@
 import { getSnapshot, probePageResponsive, getFrameSummary } from './snapshot.js';
 import { screenshot as capture } from './screenshot.js';
 import { saveRefs } from './refs.js';
+import { openNewTab } from './tabs.js';
+import { connectToTarget } from './connection.js';
 import * as actions from './actions.js';
 import { readFile } from 'node:fs/promises';
 
@@ -204,19 +206,75 @@ function requireArg(arg, usage) {
   if (arg === undefined || arg === '') throw new Error(`usage: ${usage}`);
 }
 
+export const OPEN_USAGE =
+  'usage: open <url> [--here | --new-tab]  (opens a NEW tab and makes it current; ' +
+  '--here navigates the current tab instead; --tab tN open <url> navigates tN)';
+
 /**
- * Parse the `open` command's argument. `--help`/`-h` and `--new-tab` look
- * like URLs to requireArg but aren't — catch them before navigate() turns
- * them into https://--help/ and clobbers the active tab.
+ * Parse the `open` command's arguments: `<url>` plus `--here` or `--new-tab`
+ * in any position. Flags look like URLs to requireArg but aren't — catch them
+ * before navigate() turns them into https://--help/ and clobbers a tab.
+ * @returns {{help: true}|{url: string, here: boolean, newTab: boolean}}
  */
 export function parseOpenArg(args) {
-  const usage = 'open <url>';
-  if (args[0] === '--help' || args[0] === '-h') return { help: true };
-  if (args[0] === '--new-tab') {
-    throw new Error("open does not support --new-tab; use 'agent-chrome tab new <url>'");
+  let here = false;
+  let newTab = false;
+  const pos = [];
+  for (const a of args) {
+    if (a === '--help' || a === '-h') return { help: true };
+    if (a === '--here') here = true;
+    else if (a === '--new-tab') newTab = true;
+    else if (a.startsWith('--')) throw new Error(`Unknown open flag: ${a}. ${OPEN_USAGE}`);
+    else pos.push(a);
   }
-  requireArg(args[0], usage);
-  return { url: args[0] };
+  if (here && newTab) throw new Error('open: --here and --new-tab cannot be used together');
+  requireArg(pos[0], 'open <url> [--here | --new-tab]');
+  return { url: pos[0], here, newTab };
+}
+
+/**
+ * Does this `open` leave the current tab alone? True when it opens a new tab:
+ * the default, and always with --new-tab. False for --here, and for an
+ * explicit `--tab tN` on a single `open` (the caller named the tab).
+ */
+export function opensNewTab(parsed, explicitTab = false) {
+  if (parsed.newTab) return true;
+  return !(parsed.here || explicitTab);
+}
+
+/**
+ * Run `open`. Default: create a new tab, make it this session's current tab,
+ * and point `env` (client, targetId, shortId) at it so later steps use it.
+ * The new tab is never closed here.
+ * @param {object} env - {client, port, targetId, shortId, agentId, opened[], explicitTab}
+ * @returns {Promise<{navigated: string, newTab: boolean, tab?: string}>}
+ */
+export async function openUrl(env, parsed) {
+  if (!opensNewTab(parsed, env.explicitTab)) {
+    const r = await actions.navigate(env.client, parsed.url);
+    return { navigated: r.navigated, newTab: false };
+  }
+
+  const tab = await openNewTab(env.port, env.agentId);
+  const client = await connectToTarget(env.port, tab.targetId);
+  (env.opened ??= []).push(client);
+  env.client = client;
+  env.targetId = tab.targetId;
+  env.shortId = tab.shortId;
+  try {
+    const r = await actions.navigate(client, parsed.url);
+    return { navigated: r.navigated, newTab: true, tab: tab.shortId };
+  } catch (err) {
+    err.message = `${err.message} (new tab ${tab.shortId} stays open; close it with: agent-chrome tab close ${tab.shortId})`;
+    throw err;
+  }
+}
+
+/** Close the extra connections `open` made. The caller closes env's first client. */
+export async function closeOpened(env) {
+  const list = env.opened || [];
+  env.opened = [];
+  for (const c of list) await c.close().catch(() => {});
 }
 
 function formatValue(value) {
@@ -391,9 +449,9 @@ const handlers = {
 
   async open(env, args) {
     const parsed = parseOpenArg(args);
-    if (parsed.help) return 'usage: open <url>';
-    const r = await actions.navigate(env.client, parsed.url);
-    return `ok open ${r.navigated}`;
+    if (parsed.help) return OPEN_USAGE;
+    const r = await openUrl(env, parsed);
+    return `ok open ${r.navigated}${r.newTab ? ` tab=${r.tab}` : ''}`;
   },
 
   async back(env) {
@@ -520,16 +578,20 @@ export async function runBatch(client, ctx, lines) {
   }
 
   const results = [];
-  for (let i = 0; i < steps.length; i++) {
-    const step = steps[i];
-    let out;
-    try {
-      out = await runStep(env, step.cmd, step.args);
-    } catch (err) {
-      throw new Error(`step ${i + 1}: ${step.raw}: ${err.message || String(err)}`);
+  try {
+    for (let i = 0; i < steps.length; i++) {
+      const step = steps[i];
+      let out;
+      try {
+        out = await runStep(env, step.cmd, step.args);
+      } catch (err) {
+        throw new Error(`step ${i + 1}: ${step.raw}: ${err.message || String(err)}`);
+      }
+      for (const line of out) console.log(line);
+      results.push({ step: i + 1, cmd: step.cmd, output: out });
     }
-    for (const line of out) console.log(line);
-    results.push({ step: i + 1, cmd: step.cmd, output: out });
+  } finally {
+    await closeOpened(env);
   }
 
   return results;

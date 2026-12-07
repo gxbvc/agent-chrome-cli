@@ -183,11 +183,16 @@ assertEqual(parseScreenshotArgs(['/tmp/a.png', '--grid', '25']).path, '/tmp/a.pn
 
 console.log('\nTest 8: parseOpenArg()');
 
-assertEqual(parseOpenArg(['https://example.com']), { url: 'https://example.com' }, 'plain URL passes through');
+assertEqual(parseOpenArg(['https://example.com']), { url: 'https://example.com', here: false, newTab: false }, 'plain URL passes through');
+assertEqual(parseOpenArg(['--here', 'https://example.com']), { url: 'https://example.com', here: true, newTab: false }, '--here before the URL');
+assertEqual(parseOpenArg(['https://example.com', '--here']), { url: 'https://example.com', here: true, newTab: false }, '--here after the URL');
 assertEqual(parseOpenArg(['--help']), { help: true }, '--help is not treated as a URL');
 assertEqual(parseOpenArg(['-h']), { help: true }, '-h is not treated as a URL');
-assertThrows(() => parseOpenArg(['--new-tab', 'https://example.com']),
-  '--new-tab throws instead of navigating');
+assertEqual(parseOpenArg(['--new-tab', 'https://example.com']), { url: 'https://example.com', here: false, newTab: true }, '--new-tab is accepted (same as the default)');
+assertEqual(parseOpenArg(['https://example.com', '--new-tab']), { url: 'https://example.com', here: false, newTab: true }, '--new-tab after the URL');
+assertThrows(() => parseOpenArg(['--here', '--new-tab', 'https://example.com']), '--here with --new-tab throws');
+assertThrows(() => parseOpenArg(['--bogus', 'https://example.com']), 'unknown flag throws instead of navigating');
+assertThrows(() => parseOpenArg(['--here']), '--here without a URL throws');
 assertThrows(() => parseOpenArg([]), 'missing url throws');
 
 // ── Summary ──────────────────────────────────────────────────────────

@@ -23,7 +23,17 @@ prefix. Blank lines and `#` comments are skipped. Every line is parsed up front,
 so a typo fails before the first click lands. Steps print as they run and stop at
 the first failure (stderr gets `step 3: click @e8: <reason>`, exit code 1). Refs
 from a `snapshot` step resolve in every later step. `batch --file steps.txt`
-reads from a file instead of stdin.
+reads from a file instead of stdin. A batch line `open URL` opens a new tab and
+later lines use it (`open URL --here` navigates the current tab instead).
+
+**`open` now makes a new tab; `--here` for the old way.** `open URL` opens a new
+tab, prints its id (`ok open URL tab=t5`) and makes it your session's current
+tab, so a later `snapshot` or `click` without `--tab` works on the page you just
+opened. Other sessions' tabs are never moved. `open URL --here` navigates the
+current tab; `--tab tN open URL` navigates tN; `open --new-tab URL` is the same
+as plain `open URL`. The new tab stays open until you run `tab close tN`. In
+`run`: `open(url)` opens a new tab, `open(url, {here: true})` navigates the
+current one.
 
 ## run — JavaScript with browser helpers
 
@@ -77,7 +87,9 @@ agent-chrome --tab t1 press Enter          # Enter, Tab, Escape, ArrowDown, ...
 agent-chrome --tab t1 scroll down [400]    # up|down|left|right
 agent-chrome --tab t1 screenshot [path] [--full] [--annotate] [--grid [N]]
 agent-chrome --tab t1 emulate mobile|"iPad Pro"|360 800|off
-agent-chrome --tab t1 open <url> | back | forward | reload
+agent-chrome open <url> [--here]           # NEW tab (becomes current); --here = navigate the current tab
+agent-chrome --tab t1 open <url>           # navigate tab t1
+agent-chrome --tab t1 back | forward | reload
 agent-chrome --tab t1 get url|title        # also: wait 2000
 agent-chrome --tab t1 eval "document.title"
 agent-chrome --tab t1 eval --file /tmp/script.js   # long/quoted JS without shell escaping
@@ -105,14 +117,16 @@ respond" means a native dialog is blocking the page → [docs/dialogs.md](./docs
 ## Output contract
 
 Success prints one line: `ok click @e8 role=button name="Save"`, `ok fill @e3 "text"`,
-`ok open <url>`. Value commands (`get`, `eval`, `screenshot`) print the bare value.
+`ok open <url> tab=tN` (`ok open <url>` with `--here` or `--tab`). Value commands (`get`, `eval`, `screenshot`) print the bare value.
 Batch failures print `step N: <line>: <reason>` to stderr and exit 1. Process
 timeouts exit 124. Only `snapshot`, `screenshot`, `get`, `eval`, `cdp`, and the
 `network`/`console` readers print more than a line.
 
 ## Parallel agents
 
-Give each agent its own `--agent-id` (or `AGENT_CHROME_ID`) and its own tab:
+The current tab (`--tab` omitted) is kept per `--agent-id`; without one, all
+agents share a single current tab. Give each agent its own `--agent-id` (or
+`AGENT_CHROME_ID`) and its own tab:
 `agent-chrome --agent-id a1 --tab t1 snapshot`. Without it, agents overwrite each
 other's ref caches and refs resolve to the wrong elements. Two agents on one tab
 conflict at the browser level even with separate ids.
@@ -131,6 +145,6 @@ open; use the keyboard recipe in [docs/dropdowns.md](./docs/dropdowns.md#fluent-
 - Port 9222 by default; override with `--port` or `AGENT_CHROME_PORT`
 - Timeout: 30s single-shot, **300s for `batch`/`run`**; override with `--timeout` or `AGENT_CHROME_TIMEOUT`
 - Screenshots save to `~/.agent-chrome/screenshots/`
-- `--tab` is optional; omit it to reuse the last-used tab
+- `--tab` is optional; omit it to reuse the last-used tab (the one `open` just made, after an `open`)
 - Secret fields are masked (Security, Nov 29; `src/mask.js`). `snapshot` and the result of `fill` and `type` (CLI, `batch`, `run`) show the value of every `input[type=password]`, and of every input or textarea whose name, id, label, placeholder or aria-label contains key, token, secret, password or api (any case), as `[masked, N chars]`; an empty value stays empty. The check reads the DOM element behind each node, not the printed text. To check that a fill landed, compare N with the length you typed (`fill` already verifies and throws on a mismatch). Cookie values are masked too (Security, Nov 29): agent-chrome has no cookie command, but `cdp Network.getCookies`, `Network.getAllCookies` and `Storage.getCookies` (CLI and the `cdp()` helper in `run`) print each value as `[masked, N chars]`, with name, domain, path, expires and flags unchanged. Not masked: `eval` output (for example `document.cookie`), other `cdp` methods, and page text that shows a key (the guard's format scrub covers that). Live check: open `test/mask-fixture.html` and run `snapshot`; offline test: `node test/test-mask.js`.
 - No credentials, no `.env`, no warm daemon

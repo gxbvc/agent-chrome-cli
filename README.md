@@ -58,6 +58,8 @@ One command per line, using the same syntax as the CLI minus the `agent-chrome -
 
 Read from a file instead of stdin with `batch --file steps.txt`.
 
+`open` now makes a new tab; `--here` for the old way. A batch line `open URL` opens a new tab, and later lines (without a tab of their own) use it; `open URL --here` navigates the current tab instead.
+
 ### run — JavaScript with browser helpers
 
 When the flow needs branching, loops, or retries, use `run`. The body is an async function body executed in Node (not in the page), with every CLI command available as a helper that returns a value.
@@ -189,7 +191,10 @@ Refs (`@e5`) are cached to disk between invocations and go stale when the page c
 ### Navigation & Emulation
 | Command | Description |
 |---|---|
-| `open <url>` | Navigate to URL |
+| `open <url>` | Open URL in a **new tab** and make it the current tab (prints `tab=tN`; the tab stays until `tab close`). `open` now makes a new tab; `--here` for the old way |
+| `open <url> --here` | Navigate the current tab instead (the old behavior) |
+| `--tab tN open <url>` | Navigate tab tN (explicit tab, unchanged) |
+| `open --new-tab <url>` | Same as plain `open <url>` |
 | `back` / `forward` / `reload` | History and reload |
 | `emulate [device]` | Mobile view (default iPhone 14 — 390×844) |
 | `emulate <width> <height>` | Custom mobile viewport |
@@ -212,7 +217,7 @@ Refs (`@e5`) are cached to disk between invocations and go stale when the page c
 | Flag | Description |
 |---|---|
 | `--port, -p <port>` | Chrome debug port (default: 9222, or `AGENT_CHROME_PORT` env) |
-| `--tab, -t <id>` | Target tab (e.g., t1). Omit to use last-used tab |
+| `--tab, -t <id>` | Target tab (e.g., t1). Omit to use last-used tab (per `--agent-id`; after `open`, the tab it made) |
 | `--agent-id <id>` | Isolate cache for parallel agents (or `AGENT_CHROME_ID` env) |
 | `--timeout <seconds>` | Process timeout (default: 30, or `AGENT_CHROME_TIMEOUT` env) |
 
@@ -223,8 +228,10 @@ Every mutating command prints one line on success:
 ```
 ok click @e8 role=button "Save"
 ok fill @e3 "christian@example.com"
-ok open https://example.com
+ok open https://example.com tab=t5
 ```
+
+(`open --here` and `--tab tN open` print `ok open <url>` without the tab id.)
 
 Failures print `error: <reason>` to stderr and exit non-zero (124 on timeout). Only `snapshot`, `screenshot`, `get`, `eval`, `cdp`, and the `network`/`console` readers print more than a line. In a `batch`, each step prints its own line as it runs.
 

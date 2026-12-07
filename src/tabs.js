@@ -2,7 +2,7 @@
  * Tab listing and resolution.
  * Assigns short IDs (t1, t2, ...) to Chrome page targets.
  */
-import { listTargets } from './connection.js';
+import { listTargets, createTab } from './connection.js';
 import { loadTabMap, saveTabMap } from './refs.js';
 
 /**
@@ -54,6 +54,30 @@ export async function getTabs(port, agentId) {
 
   saveTabMap(port, newMap, agentId);
   return { tabs, map: newMap };
+}
+
+/**
+ * Open a new blank tab and make it this session's current tab (`__last`).
+ * Only the calling session's map (agentId) is written; other sessions keep
+ * their own current tab. The tab is never closed here: the caller runs `tab close`.
+ * @param {number} port
+ * @param {string} [agentId]
+ * @returns {Promise<{targetId: string, shortId: string}>}
+ */
+export async function openNewTab(port, agentId) {
+  const { targetId } = await createTab(port, 'about:blank');
+  // Chrome lists a new target at once; retry a few times in case it lags.
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const { tabs, map } = await getTabs(port, agentId);
+    const tab = tabs.find(t => t.targetId === targetId);
+    if (tab) {
+      map.__last = tab.shortId;
+      saveTabMap(port, map, agentId);
+      return { targetId, shortId: tab.shortId };
+    }
+    await new Promise(r => setTimeout(r, 100));
+  }
+  throw new Error('Opened a new tab but Chrome did not list it. Run: agent-chrome tabs');
 }
 
 /**
