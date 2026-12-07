@@ -31,8 +31,9 @@ export async function startFakeChrome(initial) {
   const wss = new WebSocketServer({ noServer: true });
 
   function addTarget(url, title) {
-    const id = `FAKETARGET${String(nextId++).padStart(4, '0')}${'0'.repeat(20)}`;
-    const t = { id, type: 'page', title: title || `Title ${id.slice(0, 14)}`, url };
+    // The ref cache keys files by the first 8 chars of the id, so vary those.
+    const id = `T${String(nextId++).padStart(7, '0')}${'F'.repeat(24)}`;
+    const t = { id, type: 'page', title: title || `Title ${id.slice(0, 8)}`, url };
     targets.push(t);
     return t;
   }
