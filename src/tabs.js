@@ -4,6 +4,7 @@
  */
 import { listTargets, createTab } from './connection.js';
 import { loadTabMap, saveTabMap } from './refs.js';
+import { markOwned, touch } from './owned.js';
 
 /**
  * Build the tab list with short IDs.
@@ -64,8 +65,9 @@ export async function getTabs(port, agentId) {
  * @param {string} [agentId]
  * @returns {Promise<{targetId: string, shortId: string}>}
  */
-export async function openNewTab(port, agentId) {
+export async function openNewTab(port, agentId, { keep = false } = {}) {
   const { targetId } = await createTab(port, 'about:blank');
+  markOwned(port, targetId, { keep });
   // Chrome lists a new target at once; retry a few times in case it lags.
   for (let attempt = 0; attempt < 5; attempt++) {
     const { tabs, map } = await getTabs(port, agentId);
@@ -108,12 +110,14 @@ export async function resolveTab(port, tabArg, agentId) {
     // Update __last
     map.__last = tabArg;
     saveTabMap(port, map, agentId);
+    touch(port, targetId);
     return { targetId, shortId: tabArg };
   }
 
   // No tab specified — use __last or first
   const lastShort = map.__last;
   if (lastShort && map[lastShort]) {
+    touch(port, map[lastShort]);
     return { targetId: map[lastShort], shortId: lastShort };
   }
 

@@ -14,7 +14,8 @@ import { maskCdpResult } from './mask.js';
 import { screenshot as capture } from './screenshot.js';
 import { saveRefs } from './refs.js';
 import * as actions from './actions.js';
-import { openUrl, closeOpened } from './batch.js';
+import { openUrl, closeOpened, keepTabs } from './batch.js';
+import { assertMayAct, isInputCdp } from './owned.js';
 
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 
@@ -27,11 +28,13 @@ const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
  * @param {CDP.Client[]} [opened] - filled with the connections `open` makes; the caller closes them
  * @returns {Record<string, Function>}
  */
-export function buildHelpers(client0, ctx, opened = []) {
+export function buildHelpers(client0, ctx, opened = [], created = []) {
   const { port, agentId } = ctx;
   let client = client0;
   let targetId = ctx.targetId;
   let shortId = ctx.shortId;
+  /** Input only on a tab this session opened (see owned.js). */
+  const gate = (what) => assertMayAct(port, targetId, shortId, what);
 
   /** Page JS evaluation (named separately so it can be aliased) */
   const evalPage = (js) => actions.evaluate(client, js);
@@ -53,6 +56,7 @@ export function buildHelpers(client0, ctx, opened = []) {
 
     /** click('@e5') or click(420, 312) */
     async click(refOrX, y) {
+      gate('click');
       if (typeof y === 'number' || (y !== undefined && /^-?\d+$/.test(String(y)))) {
         return actions.clickAt(client, parseInt(String(refOrX), 10), parseInt(String(y), 10));
       }
@@ -61,6 +65,7 @@ export function buildHelpers(client0, ctx, opened = []) {
 
     /** fill('@e3', 'text', {append: true}) — throws if the value doesn't land */
     async fill(ref, text, opts = {}) {
+      gate('fill');
       const r = await actions.fill(client, port, targetId, String(ref), text ?? '', agentId, opts);
       if (!r.verified) {
         throw new Error(
@@ -72,19 +77,19 @@ export function buildHelpers(client0, ctx, opened = []) {
     },
 
     /** type('@e3', 'text') — append without clearing */
-    type: (ref, text) => actions.type(client, port, targetId, String(ref), text ?? '', agentId),
+    type: (ref, text) => (gate('type'), actions.type(client, port, targetId, String(ref), text ?? '', agentId)),
 
-    select: (ref, value) => actions.select(client, port, targetId, String(ref), value, agentId),
-    check: (ref) => actions.check(client, port, targetId, String(ref), agentId),
-    uncheck: (ref) => actions.uncheck(client, port, targetId, String(ref), agentId),
+    select: (ref, value) => (gate('select'), actions.select(client, port, targetId, String(ref), value, agentId)),
+    check: (ref) => (gate('check'), actions.check(client, port, targetId, String(ref), agentId)),
+    uncheck: (ref) => (gate('uncheck'), actions.uncheck(client, port, targetId, String(ref), agentId)),
     focus: (ref) => actions.focus(client, port, targetId, String(ref), agentId),
     hover: (ref) => actions.hover(client, port, targetId, String(ref), agentId),
 
     /** upload('@e3', '/path/a.png') or upload('@e3', ['/a.png', '/b.png']) */
     upload: (ref, files) =>
-      actions.upload(client, port, targetId, String(ref), Array.isArray(files) ? files : [files], agentId),
+      (gate('upload'), actions.upload(client, port, targetId, String(ref), Array.isArray(files) ? files : [files], agentId)),
 
-    press: (key) => actions.press(client, key),
+    press: (key) => (gate('press'), actions.press(client, key)),
     scroll: (direction = 'down', amount = 400) => actions.scroll(client, direction, amount),
     scrollIntoView: (ref) => actions.scrollIntoView(client, port, targetId, String(ref), agentId),
 
@@ -94,16 +99,16 @@ export function buildHelpers(client0, ctx, opened = []) {
      */
     async open(url, opts = {}) {
       if (typeof url !== 'string' || !url) throw new Error('usage: open(url, {here?: boolean})');
-      const env = { client, port, targetId, shortId, agentId, opened };
+      const env = { client, port, targetId, shortId, agentId, opened, created };
       try {
         return await openUrl(env, { url, here: !!opts.here, newTab: !!opts.newTab });
       } finally {
         ({ client, targetId, shortId } = env);
       }
     },
-    back: () => actions.goBack(client),
-    forward: () => actions.goForward(client),
-    reload: () => actions.reload(client),
+    back: () => (gate('back'), actions.goBack(client)),
+    forward: () => (gate('forward'), actions.goForward(client)),
+    reload: () => (gate('reload'), actions.reload(client)),
 
     wait: (ms = 1000) => actions.wait(ms),
     getUrl: () => actions.getUrl(client),
@@ -130,7 +135,10 @@ export function buildHelpers(client0, ctx, opened = []) {
     },
 
     /** Raw CDP escape hatch: cdp('Page.handleJavaScriptDialog', {accept: true}) */
-    cdp: async (method, params = {}, sessionId) => maskCdpResult(method, await client.send(method, params, sessionId)),
+    cdp: async (method, params = {}, sessionId) => {
+      if (isInputCdp(method)) gate(method);
+      return maskCdpResult(method, await client.send(method, params, sessionId));
+    },
 
     /** Print a line to stdout */
     log: (...parts) => { console.log(...parts); },
@@ -151,7 +159,8 @@ export function buildHelpers(client0, ctx, opened = []) {
  */
 export async function runScript(client, ctx, source) {
   const opened = [];
-  const helpers = buildHelpers(client, ctx, opened);
+  const created = [];
+  const helpers = buildHelpers(client, ctx, opened, created);
   let names = Object.keys(helpers);
 
   const compile = (body) => {
@@ -185,7 +194,7 @@ export async function runScript(client, ctx, source) {
   try {
     result = await fn(...names.map(n => helpers[n]));
   } finally {
-    await closeOpened({ opened });
+    await closeOpened({ opened, created, port: ctx.port }, { closeTabs: !keepTabs() });
   }
 
   if (result !== undefined) {

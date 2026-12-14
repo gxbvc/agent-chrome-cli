@@ -16,13 +16,14 @@
  */
 
 import { getTabs, resolveTab } from '../src/tabs.js';
-import { connectToTarget, createTab, closeTab, createWindow, closeWindow } from '../src/connection.js';
+import { connectToTarget, createTab, closeTab, createWindow, closeWindow, listTargets } from '../src/connection.js';
 import { getSnapshot, probePageResponsive, getFrameSummary } from '../src/snapshot.js';
 import { saveRefs, saveTabMap, loadTabMap } from '../src/refs.js';
 import * as actions from '../src/actions.js';
 import * as network from '../src/network.js';
 import * as consoleMon from '../src/console-log.js';
-import { runBatch, runStep, parseOpenArg, opensNewTab, closeOpened, OPEN_USAGE } from '../src/batch.js';
+import { runBatch, runStep, parseOpenArg, opensNewTab, closeOpened, setKeepTabs, OPEN_USAGE } from '../src/batch.js';
+import { configure as configureOwned, markOwned, forget, assertMayAct, isInputCdp, sweepIdle } from '../src/owned.js';
 import { runScript } from '../src/run.js';
 import { maskCdpResult } from '../src/mask.js';
 import { readFile } from 'node:fs/promises';
@@ -35,6 +36,7 @@ let tabArg = undefined;
 let agentId = process.env.AGENT_CHROME_ID || undefined;
 let timeout = parseInt(process.env.AGENT_CHROME_TIMEOUT || '30', 10); // seconds
 let timeoutSet = process.env.AGENT_CHROME_TIMEOUT !== undefined;
+let allowForeign = false;
 
 // Extract --port, --tab, and --agent-id flags
 const positional = [];
@@ -45,6 +47,10 @@ for (let i = 0; i < args.length; i++) {
     tabArg = args[++i];
   } else if (args[i] === '--agent-id') {
     agentId = args[++i];
+  } else if (args[i] === '--allow-foreign') {
+    allowForeign = true;
+  } else if (args[i] === '--keep-tabs') {
+    setKeepTabs(true);
   } else if (args[i] === '--timeout') {
     timeout = parseInt(args[++i], 10);
     timeoutSet = true;
@@ -64,6 +70,7 @@ for (let i = 0; i < args.length; i++) {
 
 const command = positional[0];
 const restArgs = positional.slice(1);
+configureOwned({ agentId, allowForeign });
 
 // A batch/script is many steps in one process — 30s is a footgun there.
 if (!timeoutSet && (command === 'batch' || command === 'run')) timeout = 300;
@@ -100,10 +107,26 @@ Batch & Scripts (many steps, ONE CDP connection — start here):
 
 Tab Management:
   tabs                          List all Chrome tabs with short IDs
-  tab new [url]                 Open a new tab (optionally to URL)
-  tab close [id]                Close a tab (default: current tab)
-  window new [url]              Open a new window (optionally to URL)
+  tab new [url] [--keep]        Open a new tab in the BACKGROUND (no focus, window not raised)
+  tab close [id]                Close a tab you opened (default: current tab)
+  window new [url]              Open a new window (optionally to URL); it comes to the front
   window close [id]             Close window containing tab id (default: current)
+
+How tabs are handled (this is Christian's real Chrome):
+  - Tabs you open (open, tab new, a new tab in batch or run) open in the BACKGROUND:
+    Christian's screen does not jump. Batch and run close the tabs they opened when they
+    finish (--keep-tabs or AGENT_CHROME_KEEP_TABS=1 keeps them). A single open leaves its
+    tab for the next command; close it with tab close. A tab you opened and left idle
+    for 30 minutes (AGENT_CHROME_IDLE_MIN) is closed by the next agent-chrome call from
+    anyone; --keep (open or tab new) exempts it.
+  - Input goes ONLY to tabs you opened: click, fill, type, press, select, check, uncheck,
+    upload, back, forward, reload, open --here, tab close, window close, and raw Input.*,
+    Page.navigate and Target.closeTarget through cdp. On a tab you did not open the command
+    is refused. Reading (tabs, snapshot, screenshot, get, eval, wait) works on every tab.
+    Open your own tab instead. If Christian told you in this conversation to act in that
+    exact tab, add --allow-foreign (or AGENT_CHROME_ALLOW_FOREIGN=1).
+  - To show Christian a page, do not open a tab here: use open-on.
+  - "Opened by you" means the same owner: AGENT_CHROME_ID or --agent-id, else your herdr pane.
 
 Snapshots:
   snapshot                      Accessibility tree with refs (defaults to -ic)
@@ -193,6 +216,8 @@ Options:
   --port, -p <port>             Chrome debug port (default: 9222, or AGENT_CHROME_PORT)
   --tab, -t <id>                Target tab (e.g., t1). Omit to use last-used tab.
   --agent-id <id>               Isolate cache for parallel agents (or AGENT_CHROME_ID env)
+  --keep-tabs                   batch/run: leave the tabs they opened open (or AGENT_CHROME_KEEP_TABS=1)
+  --allow-foreign               Allow input on a tab you did not open (only when Christian said so)
   --timeout <seconds>           Process timeout (default: 30, 300 for batch/run,
                                 or AGENT_CHROME_TIMEOUT env)
   --help, -h                    Show this help
@@ -216,6 +241,9 @@ if (timeout > 0) {
 
 async function main() {
   try {
+    // Close tabs that agents opened and left idle (never a tab nobody here opened).
+    await sweepIdle(port, listTargets, closeTab);
+
     // Commands that don't need a tab connection
     if (command === 'tabs') {
       return await cmdTabs();
@@ -488,6 +516,11 @@ async function cmdCdp(client) {
     }
   }
 
+  if (isInputCdp(method)) {
+    const cur = await resolveTab(port, tabArg, agentId);
+    assertMayAct(port, cur.targetId, cur.shortId, method);
+  }
+
   let result;
   try {
     result = maskCdpResult(method, await client.send(method, params, sessionId));
@@ -534,8 +567,9 @@ async function cmdEmulate(client) {
 async function cmdTab() {
   const sub = restArgs[0];
   if (sub === 'new') {
-    const url = restArgs[1] || undefined;
+    const url = restArgs.slice(1).filter(a => a !== '--keep')[0] || undefined;
     const { targetId } = await createTab(port, url || 'about:blank');
+    markOwned(port, targetId, { keep: restArgs.includes('--keep') });
     // Refresh tab list so the new tab gets a short ID
     const { tabs, map } = await getTabs(port, agentId);
     const newTab = tabs.find(t => t.targetId === targetId);
@@ -570,8 +604,10 @@ async function cmdTab() {
       error(`Cannot close the last tab. Close the browser window manually.`);
     }
 
+    try { assertMayAct(port, targetId, shortId, 'tab close'); } catch (e) { error(e.message); }
     const { success } = await closeTab(port, targetId);
     if (success) {
+      forget(port, targetId);
       console.log(`ok Closed tab ${shortId}`);
     } else {
       error(`Failed to close tab ${shortId}`);
@@ -584,8 +620,9 @@ async function cmdTab() {
 async function cmdWindow() {
   const sub = restArgs[0];
   if (sub === 'new') {
-    const url = restArgs[1] || undefined;
+    const url = restArgs.slice(1).filter(a => a !== '--keep')[0] || undefined;
     const { targetId } = await createWindow(port, url || 'about:blank');
+    markOwned(port, targetId, { keep: restArgs.includes('--keep') });
     // Refresh tab list so the new tab gets a short ID
     const { tabs, map } = await getTabs(port, agentId);
     const newTab = tabs.find(t => t.targetId === targetId);
@@ -614,6 +651,7 @@ async function cmdWindow() {
       shortId = resolved.shortId;
     }
 
+    try { assertMayAct(port, targetId, shortId, 'window close'); } catch (e) { error(e.message); }
     const { closed } = await closeWindow(port, targetId);
     console.log(`ok Closed window containing ${shortId} (${closed} tab${closed !== 1 ? 's' : ''} closed)`);
   } else {

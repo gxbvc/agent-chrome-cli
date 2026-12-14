@@ -33,7 +33,8 @@ function eq(actual, expected, msg) {
 function cli(env, args, input) {
   return new Promise(resolve => {
     const child = spawn('node', [BIN, '--port', String(env.fake.port), ...args], {
-      env: { PATH: process.env.PATH, HOME: env.home },
+      // KEEP_TABS: the older tests below check where tabs go and stay; the keep/close rules have their own tests
+      env: { PATH: process.env.PATH, HOME: env.home, ...(env.noKeep ? {} : { AGENT_CHROME_KEEP_TABS: '1' }), ...(env.extraEnv || {}) },
     });
     let out = '', err = '';
     child.stdout.on('data', d => { out += d; });
@@ -96,7 +97,7 @@ async function main() {
   for (const argv of [['open', 'https://here.test/', '--here'], ['open', '--here', 'https://here.test/']]) {
     await scenario(async env => {
       await seed(env, 'A', 't2');
-      const r = await cli(env, ['--agent-id', 'A', ...argv]);
+      const r = await cli(env, ['--agent-id', 'A', '--allow-foreign', ...argv]);
       eq(r.out, 'ok open https://here.test/', `${argv.slice(1).join(' ')}: old output, no tab id`);
       eq(env.fake.callsTo('Target.createTarget').length, 0, 'no target created');
       eq(urls(env), ['https://one.test/', 'https://here.test/', 'https://three.test/'], 'only the current tab (t2) navigated');
@@ -107,7 +108,7 @@ async function main() {
   console.log('\nTest 3: --tab tN open navigates that tab only');
   await scenario(async env => {
     await seed(env, 'A', 't2');
-    const r = await cli(env, ['--agent-id', 'A', '--tab', 't3', 'open', 'https://explicit.test/']);
+    const r = await cli(env, ['--agent-id', 'A', '--allow-foreign', '--tab', 't3', 'open', 'https://explicit.test/']);
     eq(r.out, 'ok open https://explicit.test/', 'old output');
     eq(env.fake.callsTo('Target.createTarget').length, 0, 'no target created');
     eq(urls(env), ['https://one.test/', 'https://two.test/', 'https://explicit.test/'], 'only t3 navigated');
@@ -195,7 +196,7 @@ async function main() {
     const r = await cli(env, ['--agent-id', 'A', '--tab', 't3', 'batch'], 'open https://line.test/\nget url\n');
     eq(r.out.split('\n'), ['ok open https://line.test/ tab=t4', 'https://line.test/'], 'a batch `open` line makes a new tab even when the batch started on --tab t3');
     eq(urls(env).slice(0, 3), ORIGINAL, 't3 not navigated');
-    const h = await cli(env, ['--agent-id', 'A', '--tab', 't3', 'batch'], 'open https://line2.test/ --here\n');
+    const h = await cli(env, ['--agent-id', 'A', '--allow-foreign', '--tab', 't3', 'batch'], 'open https://line2.test/ --here\n');
     eq(h.out, 'ok open https://line2.test/', '--here in a batch navigates the batch tab');
     eq(urls(env)[2], 'https://line2.test/', 't3 navigated by --here');
   });
@@ -222,6 +223,89 @@ async function main() {
     const bad = await cli(env, ['open', '--bogus', 'https://x.test/']);
     assert(bad.code === 1 && /Unknown open flag/.test(bad.err), 'unknown flag is an error, not a URL');
     eq(env.fake.callsTo('Page.navigate').length, 0, 'and navigates nothing');
+  });
+
+  console.log('\nTest 10: new tabs open in the BACKGROUND');
+  await scenario(async env => {
+    await cli(env, ['--agent-id', 'A', 'open', 'https://bg.test/']);
+    const c = env.fake.callsTo('Target.createTarget');
+    eq(c.length, 1, 'one target created');
+    eq(c[0].params.background, true, 'createTarget asks for background: true');
+    eq(env.fake.callsTo('Target.activateTarget').length + env.fake.callsTo('Page.bringToFront').length, 0, 'nothing activates or raises it');
+    await cli(env, ['--agent-id', 'A', 'tab', 'new', 'https://bg2.test/']);
+    eq(env.fake.callsTo('Target.createTarget')[1].params.background, true, 'tab new is background too');
+  });
+
+  console.log('\nTest 11: batch and run close the tabs they opened; --keep-tabs keeps them');
+  await scenario(async env => {
+    env.noKeep = true;
+    const r = await cli(env, ['--agent-id', 'A', 'batch'], 'open https://b1.test/\nget url\nopen https://b2.test/\nget url\n');
+    eq(r.out.split('\n'), ['ok open https://b1.test/ tab=t4', 'https://b1.test/', 'ok open https://b2.test/ tab=t5', 'https://b2.test/'], 'batch output as before');
+    eq(env.fake.callsTo('Target.closeTarget').length, 2, 'both tabs the batch opened are closed');
+    eq(urls(env), ORIGINAL, 'only the original tabs are left');
+    const s = await cli(env, ['--agent-id', 'A', 'run', 'await open("https://r1.test/"); return await getUrl()']);
+    eq(s.out, 'https://r1.test/', 'run works');
+    eq(urls(env), ORIGINAL, 'run closed its tab too');
+    const k = await cli(env, ['--agent-id', 'A', '--keep-tabs', 'batch'], 'open https://k1.test/\n');
+    eq(k.code, 0, 'keep-tabs batch ok');
+    eq(urls(env), [...ORIGINAL, 'https://k1.test/'], '--keep-tabs leaves the tab');
+  });
+  await scenario(async env => {
+    env.noKeep = true;
+    await cli(env, ['--agent-id', 'A', 'open', 'https://single.test/']);
+    eq(urls(env), [...ORIGINAL, 'https://single.test/'], 'a single open leaves its tab for the next command');
+    const c = await cli(env, ['--agent-id', 'A', 'tab', 'close']);
+    assert(c.code === 0 && /Closed tab/.test(c.out), `tab close closes a tab you opened (${c.out || c.err})`);
+    eq(urls(env), ORIGINAL, 'and it is gone');
+  });
+
+  console.log('\nTest 12: input only on tabs this session opened');
+  await scenario(async env => {
+    await seed(env, 'A', 't2');
+    const noInput = () => env.fake.callsTo('Input.dispatchKeyEvent').length + env.fake.callsTo('Runtime.callFunctionOn').length;
+    for (const argv of [['press', 'Enter'], ['click', '@e1'], ['fill', '@e1', 'x'], ['type', '@e1', 'x'], ['reload'], ['back'], ['tab', 'close', 't3'],
+                        ['cdp', 'Input.dispatchKeyEvent', '--params', '{"type":"keyDown"}'], ['cdp', 'Page.navigate', '--params', '{"url":"https://x.test/"}']]) {
+      const r = await cli(env, ['--agent-id', 'A', ...(argv[0] === 'tab' ? [] : []), ...argv]);
+      assert(r.code === 1 && /Refused/.test(r.err), `${argv.slice(0, 2).join(' ')} on a tab it did not open is refused (${(r.err || r.out).slice(0, 60)})`);
+    }
+    eq(noInput(), 0, 'no key press or click reached the page');
+    eq(env.fake.callsTo('Page.navigate').length, 0, 'nothing navigated');
+    eq(env.fake.callsTo('Target.closeTarget').length, 0, 'nothing closed');
+    const b = await cli(env, ['--agent-id', 'A', 'batch'], 'get url\npress Enter\n');
+    assert(b.code === 1 && /Refused/.test(b.err), 'a batch input step is refused too');
+    const run = await cli(env, ['--agent-id', 'A', 'run', 'await press("Enter")']);
+    assert(run.code === 1 && /Refused/.test(run.err), 'a run helper is refused too');
+    // reading works on any tab
+    eq((await cli(env, ['--agent-id', 'A', 'get', 'url'])).out, 'https://two.test/', 'get url works on a foreign tab');
+    const s = await cli(env, ['--agent-id', 'A', 'snapshot']);
+    assert(s.code === 0 && s.out.startsWith('[t2]'), 'snapshot works on a foreign tab');
+    const ev = await cli(env, ['--agent-id', 'A', 'eval', 'location.href']);
+    eq(ev.code, 0, 'eval (read) works on a foreign tab');
+    // the override
+    const ok = await cli(env, ['--agent-id', 'A', '--allow-foreign', 'press', 'Enter']);
+    eq(ok.code, 0, `--allow-foreign lets it through (${ok.err})`);
+    // a tab it opened is fine
+    await cli(env, ['--agent-id', 'A', 'open', 'https://mine.test/']);
+    const mine = await cli(env, ['--agent-id', 'A', 'press', 'Enter']);
+    eq(mine.code, 0, `input on its own tab works (${mine.err})`);
+  });
+  await scenario(async env => {
+    await cli(env, ['--agent-id', 'A', 'open', 'https://a-tab.test/']);
+    const idA = env.fake.targets[3].id;
+    const b = await cli(env, ['--agent-id', 'B', '--tab', 't4', 'press', 'Enter']);
+    assert(b.code === 1 && /Refused/.test(b.err), "another session cannot type into A's tab");
+    eq(env.fake.callsTo('Input.dispatchKeyEvent', idA).length, 0, "and no key reached A's tab");
+  });
+
+  console.log('\nTest 13: the idle sweep closes only tabs agents opened and left');
+  await scenario(async env => {
+    env.extraEnv = { AGENT_CHROME_IDLE_MIN: '0.002' };
+    await cli(env, ['--agent-id', 'A', 'open', 'https://idle.test/']);
+    await cli(env, ['--agent-id', 'A', 'open', 'https://kept.test/', '--keep']);
+    await new Promise(r => setTimeout(r, 400));
+    const t = await cli(env, ['--agent-id', 'B', 'tabs']);
+    eq(urls(env), [...ORIGINAL, 'https://kept.test/'], 'the idle tab is closed; the --keep tab and the original tabs stay');
+    assert(t.code === 0, 'tabs still works');
   });
 
   console.log(`\n${passed + failed} tests: ${passed} passed, ${failed} failed`);

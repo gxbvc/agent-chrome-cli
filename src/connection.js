@@ -67,7 +67,9 @@ export async function connectToBrowser(port) {
 export async function createTab(port, url = 'about:blank') {
   const client = await connectToBrowser(port);
   try {
-    const { targetId } = await client.Target.createTarget({ url });
+    // background: the tab opens without focus and without raising the window.
+    // Christian's real Chrome must never jump to a tab an agent opened.
+    const { targetId } = await client.Target.createTarget({ url, background: true });
     return { targetId };
   } finally {
     await client.close();

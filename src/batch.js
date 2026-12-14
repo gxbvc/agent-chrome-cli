@@ -13,7 +13,8 @@ import { getSnapshot, probePageResponsive, getFrameSummary } from './snapshot.js
 import { screenshot as capture } from './screenshot.js';
 import { saveRefs } from './refs.js';
 import { openNewTab } from './tabs.js';
-import { connectToTarget } from './connection.js';
+import { connectToTarget, closeTab } from './connection.js';
+import { INPUT_COMMANDS, assertMayAct, forget } from './owned.js';
 import * as actions from './actions.js';
 import { readFile } from 'node:fs/promises';
 
@@ -207,8 +208,10 @@ function requireArg(arg, usage) {
 }
 
 export const OPEN_USAGE =
-  'usage: open <url> [--here | --new-tab]  (opens a NEW tab and makes it current; ' +
-  '--here navigates the current tab instead; --tab tN open <url> navigates tN)';
+  'usage: open <url> [--here | --new-tab] [--keep]  (opens a NEW tab in the BACKGROUND and makes it current; ' +
+  '--here navigates the current tab instead, only a tab you opened; --tab tN open <url> navigates tN, same rule; ' +
+  '--keep: the idle sweep never closes this tab; batch and run close the tabs they opened when they finish, ' +
+  'unless --keep-tabs)';
 
 /**
  * Parse the `open` command's arguments: `<url>` plus `--here` or `--new-tab`
@@ -219,17 +222,19 @@ export const OPEN_USAGE =
 export function parseOpenArg(args) {
   let here = false;
   let newTab = false;
+  let keep = false;
   const pos = [];
   for (const a of args) {
     if (a === '--help' || a === '-h') return { help: true };
     if (a === '--here') here = true;
     else if (a === '--new-tab') newTab = true;
+    else if (a === '--keep') keep = true;
     else if (a.startsWith('--')) throw new Error(`Unknown open flag: ${a}. ${OPEN_USAGE}`);
     else pos.push(a);
   }
   if (here && newTab) throw new Error('open: --here and --new-tab cannot be used together');
   requireArg(pos[0], 'open <url> [--here | --new-tab]');
-  return { url: pos[0], here, newTab };
+  return { url: pos[0], here, newTab, keep };
 }
 
 /**
@@ -251,13 +256,16 @@ export function opensNewTab(parsed, explicitTab = false) {
  */
 export async function openUrl(env, parsed) {
   if (!opensNewTab(parsed, env.explicitTab)) {
+    // navigating a tab is input: only a tab this session opened
+    assertMayAct(env.port, env.targetId, env.shortId, 'open (navigate)');
     const r = await actions.navigate(env.client, parsed.url);
     return { navigated: r.navigated, newTab: false };
   }
 
-  const tab = await openNewTab(env.port, env.agentId);
+  const tab = await openNewTab(env.port, env.agentId, { keep: !!parsed.keep });
   const client = await connectToTarget(env.port, tab.targetId);
   (env.opened ??= []).push(client);
+  (env.created ??= []).push(tab.targetId);
   env.client = client;
   env.targetId = tab.targetId;
   env.shortId = tab.shortId;
@@ -270,12 +278,31 @@ export async function openUrl(env, parsed) {
   }
 }
 
-/** Close the extra connections `open` made. The caller closes env's first client. */
-export async function closeOpened(env) {
+/**
+ * Close the extra connections `open` made. The caller closes env's first client.
+ * With `closeTabs` it also closes the tabs this run opened (batch and run: the work
+ * is done when they end), unless the caller asked to keep them.
+ */
+export async function closeOpened(env, { closeTabs = false } = {}) {
   const list = env.opened || [];
   env.opened = [];
   for (const c of list) await c.close().catch(() => {});
+  const created = env.created || [];
+  env.created = [];
+  if (closeTabs) {
+    for (const id of created) {
+      try { await closeTab(env.port, id); } catch { /* already gone */ }
+      forget(env.port, id);
+    }
+  }
 }
+
+/** True when --keep-tabs or AGENT_CHROME_KEEP_TABS=1 asks batch and run to leave their tabs open. */
+export function keepTabs() {
+  return keepTabsFlag || process.env.AGENT_CHROME_KEEP_TABS === '1';
+}
+let keepTabsFlag = false;
+export function setKeepTabs(v) { keepTabsFlag = !!v; }
 
 function formatValue(value) {
   if (value === undefined) return undefined;
@@ -530,6 +557,9 @@ export async function runStep(env, cmd, args = []) {
   if (!handler) {
     throw new Error(`Unknown command: ${cmd}. Run 'agent-chrome --help' for usage.`);
   }
+  if (INPUT_COMMANDS.has(cmd)) {
+    assertMayAct(env.port, env.targetId, env.shortId, cmd);
+  }
   const out = await handler(env, args);
   if (out === undefined || out === null) return [];
   return Array.isArray(out) ? out : [out];
@@ -553,6 +583,7 @@ export async function runBatch(client, ctx, lines) {
     targetId: ctx.targetId,
     shortId: ctx.shortId,
     agentId: ctx.agentId,
+    created: [],
   };
 
   const source = Array.isArray(lines) ? lines : String(lines).split('\n');
@@ -591,7 +622,7 @@ export async function runBatch(client, ctx, lines) {
       results.push({ step: i + 1, cmd: step.cmd, output: out });
     }
   } finally {
-    await closeOpened(env);
+    await closeOpened(env, { closeTabs: !keepTabs() });
   }
 
   return results;

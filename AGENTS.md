@@ -122,6 +122,26 @@ Batch failures print `step N: <line>: <reason>` to stderr and exit 1. Process
 timeouts exit 124. Only `snapshot`, `screenshot`, `get`, `eval`, `cdp`, and the
 `network`/`console` readers print more than a line.
 
+## Christian's Chrome: background tabs, own tabs only (Dec 14, 2026)
+
+This is his real Chrome. Two rules are in the tool, not only in the docs:
+
+- **Tabs you open do not take focus.** `open`, `tab new` and the tabs a `batch` or
+  `run` opens use `Target.createTarget` with `background: true`: no focus, no
+  window raise. Batch and `run` close the tabs they opened when they end
+  (`--keep-tabs` or `AGENT_CHROME_KEEP_TABS=1` keeps them). A single `open` leaves its
+  tab for the next command; close it with `tab close`. An opened tab left idle for 30
+  minutes (`AGENT_CHROME_IDLE_MIN`) is closed by the next call from anyone; `--keep`
+  on `open` or `tab new` exempts it. A tab to show Christian is `open-on`'s job.
+- **Input goes only to tabs you opened.** `click`, `fill`, `type`, `press`, `select`,
+  `check`, `uncheck`, `upload`, `back`, `forward`, `reload`, `open --here`, `tab close`,
+  `window close` and raw `Input.*`, `Page.navigate`, `Target.closeTarget` through `cdp`
+  are refused on any other tab. Reading (`tabs`, `snapshot`, `screenshot`, `get`,
+  `eval`, `wait`) works everywhere. "You" is `AGENT_CHROME_ID` or `--agent-id`, else
+  your herdr pane. The list is `~/.agent-chrome/owned-<port>.json` (`src/owned.js`).
+  `--allow-foreign` (or `AGENT_CHROME_ALLOW_FOREIGN=1`) overrides it: only when
+  Christian told you in this conversation to act in that exact tab.
+
 ## Parallel agents
 
 The current tab (`--tab` omitted) is kept per `--agent-id`; without one, all
