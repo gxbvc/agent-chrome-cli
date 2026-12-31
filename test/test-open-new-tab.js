@@ -308,6 +308,14 @@ async function main() {
     assert(t.code === 0, 'tabs still works');
   });
 
+  console.log('\nTest 14: a tab ID that is gone: the error shows no title and no address of any open tab');
+  await scenario(async env => {
+    const r = await cli(env, ['--agent-id', 'A', '--tab', 't99', 'get', 'url']);
+    assert(r.code !== 0 && /not found/.test(r.err) && /agent-chrome tabs/.test(r.err), 'it fails and names the tabs command');
+    const said = r.out + r.err;
+    assert(env.fake.targets.length === 3 && env.fake.targets.every(t => !said.includes(t.title) && !said.includes(t.url)), 'no title or address in the output');
+  });
+
   console.log(`\n${passed + failed} tests: ${passed} passed, ${failed} failed`);
   process.exit(failed ? 1 : 0);
 }

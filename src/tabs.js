@@ -104,8 +104,8 @@ export async function resolveTab(port, tabArg, agentId) {
       if (tabArg === 'new') {
         throw new Error('"new" is not a tab ID. To open a new tab, use: agent-chrome tab new [url]');
       }
-      const available = tabs.map(t => `${t.shortId} (${t.title.slice(0, 40)})`).join('\n  ');
-      throw new Error(`Tab "${tabArg}" not found. Available tabs:\n  ${available}`);
+      // No titles here: they are Christian's open tabs, and errors land in session logs.
+      throw new Error(`Tab "${tabArg}" not found (closed, or another session's ID). Run 'agent-chrome tabs' to list tabs.`);
     }
     // Update __last
     map.__last = tabArg;
